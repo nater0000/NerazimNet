@@ -2,6 +2,7 @@ import ipaddress
 import logging
 import os
 import re
+import socket
 import time
 import sys
 from fabric import Connection, Config
@@ -138,6 +139,7 @@ class ServerProvisioner:
                 if not self._configure_firewall(c): return False, self.log_output
                 if not self._ensure_nginx_running(c): return False, self.log_output
                 if not self._ensure_nginx_stream_support(c): return False, self.log_output
+                if not self._verify_frps_endpoint(c): return False, self.log_output
 
                 self._log("\n✅ Full VPS provisioning completed successfully!")
                 return True, self.log_output
@@ -444,6 +446,40 @@ class ServerProvisioner:
             self._log(f"❌ Failed to ensure Nginx stream support: {e}")
             logging.error("Nginx stream support setup failed", exc_info=True)
             return False
+
+    def _verify_frps_endpoint(self, c: Connection) -> bool:
+        """Post-install check: frps must listen on 7000/tcp+udp AND be
+        reachable from the public internet. OS firewalls (UFW) are opened
+        during provisioning, but many VPS providers (IONOS, Oracle, AWS
+        security groups) have an external firewall we cannot touch — the
+        only way to know is to actually connect."""
+        try:
+            tcp = c.run("ss -tln | grep ':7000' || true", warn=True, hide=True)
+            udp = c.run("ss -uln | grep ':7000' || true", warn=True, hide=True)
+            if ':7000' not in (tcp.stdout or ''):
+                self._log("❌ frps is not listening on TCP 7000 — check 'journalctl -u frps'.")
+                return False
+            if ':7000' not in (udp.stdout or ''):
+                self._log("⚠️ frps is not listening on UDP 7000 — QUIC transport won't work (TCP fallback may still).")
+            else:
+                self._log("frps is listening on 7000/tcp + 7000/udp.")
+
+            try:
+                with socket.create_connection((self.host, self.FRP_BIND_PORT), timeout=5):
+                    self._log("Verified: port 7000 is reachable from the internet.")
+            except OSError:
+                self._log("\n" + "!" * 60)
+                self._log(f"⚠️  frps IS RUNNING but port 7000 is NOT reachable from outside.")
+                self._log("    UFW is configured — this means your VPS PROVIDER's firewall")
+                self._log("    is dropping the packets (e.g. IONOS Cloud Panel firewall,")
+                self._log("    AWS security groups, Oracle security lists).")
+                self._log("    >> Open inbound TCP 7000 AND UDP 7000 in your provider's panel <<")
+                self._log("    Tunnels cannot connect until this is fixed.")
+                self._log("!" * 60 + "\n")
+            return True
+        except Exception as e:
+            self._log(f"⚠️ Could not verify frps endpoint: {e}")
+            return True  # verification failure itself isn't fatal
 
     # =========================================================================
     # Route synchronization (runs when tunnel configs are saved)

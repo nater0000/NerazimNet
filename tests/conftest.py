@@ -46,8 +46,9 @@ class FakeController:
         fn()
 
 
-def make_server(oid='srv1', ip='10.0.0.1'):
-    return {'id': oid, '_type': 'server', 'ip_address': ip, 'name': 'VPS One'}
+def make_server(oid='srv1', ip='10.0.0.1', provisioned=True):
+    return {'id': oid, '_type': 'server', 'ip_address': ip, 'name': 'VPS One',
+            'is_provisioned': provisioned}
 
 
 def make_tunnel(tid='tun1', server_id='srv1', route_type='tunnel',

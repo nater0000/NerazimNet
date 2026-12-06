@@ -601,13 +601,23 @@ class TunnelManager:
         if not server_config:
             return False, "Server config not found."
 
+        is_local_route = tunnel_config.get('route_type', 'tunnel') == 'local'
+        # A tunnel needs frps on the VPS — without it frpc just retries
+        # forever against a dead port. 'local' routes only need Nginx.
+        if not is_local_route and not server_config.get('is_provisioned'):
+            server_name = server_config.get('name') or server_config.get('ip_address')
+            msg = (f"Server '{server_name}' has not been provisioned — frps is not "
+                   "installed. Run 'Setup' on the Servers tab (or check "
+                   "'I have manually configured this server' if you set it up yourself).")
+            logging.warning(msg)
+            return False, msg
+
         automation_creds = self.controller.get_automation_credentials()
         if not automation_creds or not automation_creds.get('frp_token'):
             msg = "Automation credentials (FRP token) not found."
             logging.error(msg)
             return False, f"{msg}\nPlease configure in Settings."
 
-        is_local_route = tunnel_config.get('route_type', 'tunnel') == 'local'
         if not is_local_route and not self._parse_local_dest(tunnel_config.get('local_destination', '')):
             return False, "Invalid local destination (expected 'host:port')."
 

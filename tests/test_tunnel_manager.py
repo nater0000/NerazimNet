@@ -114,6 +114,22 @@ class TestReconcile:
         manager.stop_tunnel('tun1')
         assert not os.path.exists(path)
 
+    def test_unprovisioned_server_rejects_start(self, manager):
+        c = manager.controller
+        c.objects = {'srv1': make_server(provisioned=False), 'tun1': make_tunnel()}
+        ok, msg = manager.start_tunnel('tun1')
+        assert not ok
+        assert 'not been provisioned' in msg
+        assert 'tun1' not in manager.desired_tunnels
+
+    def test_unprovisioned_server_allows_local_route(self, manager):
+        # 'local' routes only need Nginx — no frps required.
+        c = manager.controller
+        c.objects = {'srv1': make_server(provisioned=False),
+                     'tun1': make_tunnel(route_type='local')}
+        ok, _ = manager.start_tunnel('tun1')
+        assert ok
+
     def test_no_token_writes_nothing(self, manager):
         manager.controller.credentials = {}
         manager.controller.objects = {'srv1': make_server(), 'tun1': make_tunnel()}

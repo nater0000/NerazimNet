@@ -14,9 +14,13 @@ class FakeResult:
 class FakeConnection:
     """Records run/sudo commands; answers 'uname -m' with a canned arch."""
 
-    def __init__(self, machine='x86_64', certbot_certificates=''):
+    def __init__(self, machine='x86_64', certbot_certificates='',
+                 ss_tcp='tcp LISTEN 0 4096 0.0.0.0:7000',
+                 ss_udp='udp UNCONN 0 0 0.0.0.0:7000'):
         self.machine = machine
         self.certbot_certificates = certbot_certificates
+        self.ss_tcp = ss_tcp
+        self.ss_udp = ss_udp
         self.commands = []
         self.uploads = {}  # remote_path -> content
 
@@ -26,6 +30,10 @@ class FakeConnection:
             return FakeResult(stdout=f'{self.machine}\n')
         if '--version' in cmd:
             return FakeResult(ok=False)  # force install path
+        if 'ss -tln' in cmd:
+            return FakeResult(stdout=self.ss_tcp)
+        if 'ss -uln' in cmd:
+            return FakeResult(stdout=self.ss_udp)
         return FakeResult()
 
     def sudo(self, cmd, **kwargs):
@@ -219,3 +227,32 @@ class TestSyncSingleRoute:
     def test_conf_name_sanitizes_wildcard(self, provisioner):
         assert provisioner._conf_name('*.lab.example.com') == 'wildcard.lab.example.com'
         assert provisioner._conf_name('app.example.com') == 'app.example.com'
+
+
+class TestVerifyFrpsEndpoint:
+    def test_fails_when_not_listening(self, provisioner):
+        conn = FakeConnection(ss_tcp='', ss_udp='')
+        assert not provisioner._verify_frps_endpoint(conn)
+        assert any('not listening' in m for m in provisioner.log_output)
+
+    def test_warns_when_externally_unreachable(self, provisioner, monkeypatch):
+        import controllers.server_provisioner as sp_mod
+        def boom(addr, timeout=None):
+            raise OSError('timed out')
+        monkeypatch.setattr(sp_mod.socket, 'create_connection', boom)
+        conn = FakeConnection()
+        # Verification itself doesn't fail provisioning — the listener is
+        # confirmed; the loud warning tells the user to fix the provider fw.
+        assert provisioner._verify_frps_endpoint(conn)
+        assert any('provider' in m.lower() and 'firewall' in m.lower()
+                   for m in provisioner.log_output)
+
+    def test_passes_fully_reachable(self, provisioner, monkeypatch):
+        import controllers.server_provisioner as sp_mod
+        class DummySock:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        monkeypatch.setattr(sp_mod.socket, 'create_connection',
+                            lambda addr, timeout=None: DummySock())
+        assert provisioner._verify_frps_endpoint(FakeConnection())
+        assert any('reachable from the internet' in m for m in provisioner.log_output)

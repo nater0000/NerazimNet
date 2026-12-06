@@ -884,6 +884,16 @@ class App(ctk.CTk):
         tunnels = [t for t in self.get_tunnels() if t.get('server_id') == server_id]
         log_dialog = ProvisioningLogDialog(self, server_name=server_label, action="Route Sync")
 
+        if not server.get('is_provisioned'):
+            # Route sync writes Nginx config only — no frps, no firewall.
+            # Say so up front so a successful sync isn't mistaken for setup.
+            self.after(0, log_dialog.update_log, [
+                f"⚠️ Server '{server_label}' is not marked provisioned.",
+                "   Route sync only writes Nginx/Certbot config — it does NOT",
+                "   install frps or open port 7000. Tunnels cannot start until",
+                "   'Setup' is run on the Servers tab.",
+                ""])
+
         def run_sync():
             try:
                 # Opt-in Cloudflare DNS sync: with no token configured this
