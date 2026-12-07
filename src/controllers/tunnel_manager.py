@@ -62,7 +62,8 @@ class TunnelManager:
         self.tunnel_logs = {}                 # { tunnel_id: deque() } - tunnel-specific events
         self.tunnel_error_messages = {}       # { tunnel_id: "error message" }
         self.proxy_statuses = {}              # { tunnel_id: proxy status entry from frpc API }
-        self.local_route_health = {}          # { tunnel_id: {'ok': bool, 'message': str} }
+        self.route_health = {}                # { tunnel_id: {'ok','code','latency_ms','detail'} }
+        self.tunnel_stats = {}                # { tunnel_id: {'drops': int, 'last_drop': ts} }
         self._prev_statuses = {}              # { tunnel_id: last status } for drop/reconnect notifications
         self._starting_since = {}             # { tunnel_id: timestamp } transitional-state watchdog
         self._admin_ports = {}                # { server_id: port }
@@ -315,6 +316,15 @@ class TunnelManager:
                 f'localPort = {local_port}',
                 f'remotePort = {remote_port}',
                 '',
+                # Native frpc health check: when the local service stops
+                # listening the proxy phase becomes "check failed" and its
+                # remote port is released until the service comes back.
+                '[proxies.healthCheck]',
+                'type = "tcp"',
+                'intervalSeconds = 5',
+                'timeoutSeconds = 2',
+                'maxFailed = 2',
+                '',
             ]
 
             # Extra service ports (e.g. '7880:localhost:7880, raw:7881:localhost:7881',
@@ -369,6 +379,16 @@ class TunnelManager:
                         f'remotePort = "{remote_ports}"',
                         '',
                     ]
+                    if scheme != 'udp':
+                        # UDP proxies can't TCP-healthcheck; raw/tcp can.
+                        lines += [
+                            '[proxies.healthCheck]',
+                            'type = "tcp"',
+                            'intervalSeconds = 5',
+                            'timeoutSeconds = 2',
+                            'maxFailed = 2',
+                            '',
+                        ]
                     continue
 
                 lines += [
@@ -380,6 +400,16 @@ class TunnelManager:
                     f'remotePort = {remote_lo}',
                     '',
                 ]
+                if scheme != 'udp':
+                    # UDP proxies can't TCP-healthcheck; raw/tcp/http/wss can.
+                    lines += [
+                        '[proxies.healthCheck]',
+                        'type = "tcp"',
+                        'intervalSeconds = 5',
+                        'timeoutSeconds = 2',
+                        'maxFailed = 2',
+                        '',
+                    ]
 
         return "\n".join(lines)
 
@@ -728,7 +758,7 @@ class TunnelManager:
                 now = time.time()
                 if now - self._last_health_check >= self.LOCAL_HEALTH_INTERVAL_S:
                     self._last_health_check = now
-                    self._check_local_routes()
+                    self._check_route_health()
 
                 self._monitor_stop.wait(5)
             except Exception as e:
@@ -836,26 +866,42 @@ class TunnelManager:
         with self._lock:
             self.proxy_statuses = statuses
 
-    def _check_local_routes(self):
-        """Health-checks desired 'local' routes via their public HTTPS endpoint."""
+    def _check_route_health(self):
+        """End-to-end probe of every desired route's public HTTPS endpoint.
+
+        A HEAD request through https://hostname exercises the whole chain —
+        DNS -> VPS Nginx -> frps -> frpc -> local service — so failures and
+        latency here reflect what a real visitor sees. Local-route health
+        uses the same path (Nginx -> service on the VPS itself).
+        """
         with self._lock:
             desired = list(self.desired_tunnels)
+        seen = set()
         for tunnel_id in desired:
             tunnel = self.controller.get_object_by_id(tunnel_id)
-            if not tunnel or tunnel.get('route_type', 'tunnel') != 'local':
-                with self._lock:
-                    self.local_route_health.pop(tunnel_id, None)
+            hostname = (tunnel or {}).get('hostname') or ''
+            if not tunnel or not hostname or hostname.startswith('*.'):
+                # No resolvable endpoint for wildcard ingress — its local
+                # service health is still covered by frpc's healthCheck.
                 continue
-            hostname = tunnel.get('hostname')
-            if not hostname:
-                continue
+            seen.add(tunnel_id)
             try:
+                t0 = time.monotonic()
                 resp = requests.head(f"https://{hostname}", timeout=5, allow_redirects=True)
-                entry = {'ok': True, 'message': f"Connected (HTTP {resp.status_code})"}
+                latency_ms = int((time.monotonic() - t0) * 1000)
+                code = resp.status_code
+                ok = code < 500  # any <5xx response proves the path is alive (401 = auth gate works)
+                detail = f"HTTP {code}" if ok else f"public route returned HTTP {code}"
+                entry = {'ok': ok, 'code': code, 'latency_ms': latency_ms, 'detail': detail}
             except requests.RequestException as e:
-                entry = {'ok': False, 'message': f"Route unreachable: {e.__class__.__name__}"}
+                entry = {'ok': False, 'code': None, 'latency_ms': None,
+                         'detail': f"public route unreachable ({e.__class__.__name__})"}
             with self._lock:
-                self.local_route_health[tunnel_id] = entry
+                self.route_health[tunnel_id] = entry
+        # Drop entries for tunnels no longer desired/checked
+        with self._lock:
+            for tid in [t for t in self.route_health if t not in seen]:
+                self.route_health.pop(tid, None)
 
     def _reset_server_attempt(self, server_id):
         """Clear a server's latched failure/transport state so the next
@@ -951,13 +997,23 @@ class TunnelManager:
         if not server_config:
             return False, "Server config not found."
 
+        is_local_route = tunnel_config.get('route_type', 'tunnel') == 'local'
+        # A tunnel needs frps on the VPS — without it frpc just retries
+        # forever against a dead port. 'local' routes only need Nginx.
+        if not is_local_route and not server_config.get('is_provisioned'):
+            server_name = server_config.get('name') or server_config.get('ip_address')
+            msg = (f"Server '{server_name}' has not been provisioned — frps is not "
+                   "installed. Run 'Setup' on the Servers tab (or check "
+                   "'I have manually configured this server' if you set it up yourself).")
+            logging.warning(msg)
+            return False, msg
+
         automation_creds = self.controller.get_automation_credentials()
         if not automation_creds or not automation_creds.get('frp_token'):
             msg = "Automation credentials (FRP token) not found."
             logging.error(msg)
             return False, f"{msg}\nPlease configure in Settings."
 
-        is_local_route = tunnel_config.get('route_type', 'tunnel') == 'local'
         if not is_local_route and not self._parse_local_dest(tunnel_config.get('local_destination', '')):
             return False, "Invalid local destination (expected 'host:port')."
 
@@ -996,7 +1052,7 @@ class TunnelManager:
             was_desired = tunnel_id in self.desired_tunnels
             self.desired_tunnels.discard(tunnel_id)
             self.tunnel_error_messages.pop(tunnel_id, None)
-            self.local_route_health.pop(tunnel_id, None)
+            self.route_health.pop(tunnel_id, None)
             if tunnel_id in self.tunnel_logs:
                 self.tunnel_logs[tunnel_id].append("--- Tunnel stop requested ---\n")
 
@@ -1045,7 +1101,8 @@ class TunnelManager:
         with self._lock:
             desired = set(self.desired_tunnels)
             proxy_statuses = dict(self.proxy_statuses)
-            local_health = dict(self.local_route_health)
+            route_health = dict(self.route_health)
+            stats = {k: dict(v) for k, v in self.tunnel_stats.items()}
             errors = dict(self.tunnel_error_messages)
             daemons = dict(self.frp_daemons)
 
@@ -1068,14 +1125,17 @@ class TunnelManager:
                 continue
 
             # Desired on this device
+            health = route_health.get(tid)
             if is_local:
-                health = local_health.get(tid)
                 if health is None:
                     statuses[tid] = {'status': 'running', 'message': 'Route synced (checking...)'}
                 elif health['ok']:
-                    statuses[tid] = {'status': 'running', 'message': health['message']}
+                    msg = f"Connected (HTTP {health.get('code')})"
+                    if health.get('latency_ms') is not None:
+                        msg += f" · {health['latency_ms']} ms"
+                    statuses[tid] = {'status': 'running', 'message': msg}
                 else:
-                    statuses[tid] = {'status': 'error', 'message': health['message']}
+                    statuses[tid] = {'status': 'error', 'message': health['detail']}
                 continue
 
             if tid in errors:
@@ -1168,11 +1228,32 @@ class TunnelManager:
                 # transitional, not an error.
                 statuses[tid] = {'status': 'stopped', 'message': trying,
                                  'short': trying_short}
+            elif proxy_status == 'check failed':
+                # frpc's healthCheck: the tunnel link is up but the local
+                # service isn't listening (its remote port is released).
+                local_port = (self._parse_local_dest(tunnel.get('local_destination', '')) or (None, '?'))[1]
+                statuses[tid] = {'status': 'warning',
+                                 'message': f'Connected (local port {local_port} not listening)'}
             elif proxy_status == 'running':
+                if health and not health['ok']:
+                    # Tunnel up, local service listening, but the public
+                    # path is broken (e.g. Nginx 502, DNS, TLS). 'edge' is
+                    # distinct from 'warning' (local side) on the dashboard.
+                    statuses[tid] = {'status': 'edge',
+                                     'message': f"Connected ({health['detail']})"}
+                    continue
+                parts = []
                 conns = proxy.get('cur_conns')
-                message = f"Connected ({conns} conn)" if conns is not None else 'Connected'
+                if conns is not None:
+                    parts.append(f"{conns} conn")
+                if health and health.get('latency_ms') is not None:
+                    parts.append(f"{health['latency_ms']} ms")
+                drops = stats.get(tid, {}).get('drops', 0)
+                if drops:
+                    parts.append(f'{drops} drops')
                 if extra and extra.get('err'):
-                    message = f"Connected (extra port {extra.get('remote_port', '?')} failed)"
+                    parts.append(f"extra port {extra.get('remote_port', '?')} failed")
+                message = 'Connected' + (f" ({', '.join(parts)})" if parts else '')
                 statuses[tid] = {'status': 'running', 'message': message}
             else:
                 err = proxy.get('err') or (extra or {}).get('err') or proxy.get('status', 'Unknown')
@@ -1244,6 +1325,10 @@ class TunnelManager:
             new = info.get('status')
             name = hostnames.get(tid, tid)
             if old == 'running' and new == 'error':
+                with self._lock:
+                    st = self.tunnel_stats.setdefault(tid, {'drops': 0, 'last_drop': None})
+                    st['drops'] += 1
+                    st['last_drop'] = time.time()
                 self._notify('Tunnel down', f"{name}: {info.get('message', 'error')}")
             elif old == 'error' and new == 'running':
                 self._notify('Tunnel reconnected', name)
@@ -1265,7 +1350,7 @@ class TunnelManager:
             self.tunnel_logs.pop(tunnel_id, None)
             self._prev_statuses.pop(tunnel_id, None)
             self.tunnel_error_messages.pop(tunnel_id, None)
-            self.local_route_health.pop(tunnel_id, None)
+            self.route_health.pop(tunnel_id, None)
 
     def get_tunnel_log(self, tunnel_id: str) -> str:
         """Returns tunnel-specific events plus the owning server's frpc log."""

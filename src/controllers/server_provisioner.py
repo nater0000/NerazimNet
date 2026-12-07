@@ -4,12 +4,15 @@ import logging
 import os
 import re
 import secrets
+import socket
 import time
 import sys
 from fabric import Connection, Config
 from invoke.exceptions import UnexpectedExit
 from io import BytesIO
 from jinja2 import Environment, FileSystemLoader
+
+from utils.htpasswd import htpasswd_line
 
 class ServerProvisioner:
     """
@@ -224,6 +227,7 @@ class ServerProvisioner:
                 if not self._configure_firewall(c): return False, self.log_output
                 if not self._ensure_nginx_running(c): return False, self.log_output
                 if not self._ensure_nginx_stream_support(c): return False, self.log_output
+                if not self._verify_frps_endpoint(c): return False, self.log_output
 
                 self._log("\n✅ Full VPS provisioning completed successfully!")
                 return True, self.log_output
@@ -311,6 +315,7 @@ class ServerProvisioner:
             "/usr/bin/cp /tmp/nerazimnet-* /etc/nginx/sites-available/*",
             "/usr/bin/cp /tmp/nerazimnet-* /etc/nginx/streams-available/*",
             "/usr/bin/cp /tmp/nerazimnet-* /etc/nginx/nerazimnet-managed.list",
+            "/usr/bin/cp /tmp/nerazimnet-* /etc/nginx/htpasswd-*",
             "/usr/bin/ln -sfn /etc/nginx/sites-available/* /etc/nginx/sites-enabled/",
             "/usr/bin/ln -sfn /etc/nginx/streams-available/* /etc/nginx/streams-enabled/",
             "/usr/bin/rm -f /etc/nginx/sites-available/*",
@@ -320,6 +325,8 @@ class ServerProvisioner:
             "/usr/bin/chmod 644 /etc/nginx/sites-available/*",
             "/usr/bin/chmod 644 /etc/nginx/streams-available/*",
             "/usr/bin/chmod 644 /etc/nginx/nerazimnet-managed.list",
+            "/usr/bin/chmod 644 /etc/nginx/htpasswd-*",
+            "/usr/bin/rm -f /etc/nginx/htpasswd-*",
             "/usr/bin/mkdir -p /etc/nginx/streams-available /etc/nginx/streams-enabled",
             "/bin/mkdir -p /etc/nginx/streams-available /etc/nginx/streams-enabled",
         ]
@@ -589,6 +596,40 @@ class ServerProvisioner:
             logging.error("Nginx stream support setup failed", exc_info=True)
             return False
 
+    def _verify_frps_endpoint(self, c: Connection) -> bool:
+        """Post-install check: frps must listen on 7000/tcp+udp AND be
+        reachable from the public internet. OS firewalls (UFW) are opened
+        during provisioning, but many VPS providers (IONOS, Oracle, AWS
+        security groups) have an external firewall we cannot touch — the
+        only way to know is to actually connect."""
+        try:
+            tcp = c.run("ss -tln | grep ':7000' || true", warn=True, hide=True)
+            udp = c.run("ss -uln | grep ':7000' || true", warn=True, hide=True)
+            if ':7000' not in (tcp.stdout or ''):
+                self._log("❌ frps is not listening on TCP 7000 — check 'journalctl -u frps'.")
+                return False
+            if ':7000' not in (udp.stdout or ''):
+                self._log("⚠️ frps is not listening on UDP 7000 — QUIC transport won't work (TCP fallback may still).")
+            else:
+                self._log("frps is listening on 7000/tcp + 7000/udp.")
+
+            try:
+                with socket.create_connection((self.host, self.FRP_BIND_PORT), timeout=5):
+                    self._log("Verified: port 7000 is reachable from the internet.")
+            except OSError:
+                self._log("\n" + "!" * 60)
+                self._log(f"⚠️  frps IS RUNNING but port 7000 is NOT reachable from outside.")
+                self._log("    UFW is configured — this means your VPS PROVIDER's firewall")
+                self._log("    is dropping the packets (e.g. IONOS Cloud Panel firewall,")
+                self._log("    AWS security groups, Oracle security lists).")
+                self._log("    >> Open inbound TCP 7000 AND UDP 7000 in your provider's panel <<")
+                self._log("    Tunnels cannot connect until this is fixed.")
+                self._log("!" * 60 + "\n")
+            return True
+        except Exception as e:
+            self._log(f"⚠️ Could not verify frps endpoint: {e}")
+            return True  # verification failure itself isn't fatal
+
     # =========================================================================
     # Route synchronization (runs when tunnel configs are saved)
     # =========================================================================
@@ -624,13 +665,13 @@ class ServerProvisioner:
                 ipv6 = c.run('test -f /proc/net/if_inet6', warn=True, hide=True).ok
                 self._log(f"IPv6 listeners: {'enabled' if ipv6 else 'skipped (kernel IPv6 disabled)'}")
 
-                managed_hostnames = set()
+                managed_names = set()
                 for tunnel in tunnels:
                     if not self._sync_single_route(c, tunnel, server_ip, ipv6=ipv6):
                         return False, self.log_output
-                    managed_hostnames.add(tunnel['hostname'])
+                    managed_names.add(self._conf_name(tunnel['hostname']))
 
-                if not self._cleanup_stale_configs(c, managed_hostnames):
+                if not self._cleanup_stale_configs(c, managed_names):
                     return False, self.log_output
 
                 # Final validation + reload
@@ -708,6 +749,62 @@ class ServerProvisioner:
                 http_ports.append(int(remote))
         return http_ports, stream_ports
 
+    @staticmethod
+    def _conf_name(hostname: str) -> str:
+        """Filesystem-safe config name — a literal '*' in a remote path would
+        glob-expand inside sudo'd shell commands."""
+        return hostname.replace('*.', 'wildcard.')
+
+    def _find_wildcard_cert(self, c: Connection, hostname: str) -> str | None:
+        """Returns the certbot lineage name whose cert covers '*.example.com',
+        or None. Wildcard certs need DNS-01 — certbot --nginx can't get them,
+        so we only consume a cert that already exists on the VPS."""
+        # Preferred path: the root-owned wrapper (NOPASSWD sudo can list
+        # certbot lineages through it). Hostname is regex-validated upstream;
+        # single-quote anyway — a literal '*' would glob-expand otherwise.
+        result = c.sudo(
+            f"{self.CERTBOT_WRAPPER_PATH} cert-name '{hostname}'",
+            warn=True, hide=True)
+        if result.ok and (result.stdout or '').strip():
+            return result.stdout.strip().splitlines()[0].strip()
+
+        # Fallback for sessions with unrestricted sudo (password auth during
+        # provisioning, or manually-managed servers without the wrapper).
+        result = c.sudo('certbot certificates 2>/dev/null', warn=True, hide=True)
+        if not result.ok:
+            return None
+        cert_name = None
+        for line in result.stdout.splitlines():
+            line = line.strip()
+            if line.startswith('Certificate Name:'):
+                cert_name = line.split(':', 1)[1].strip()
+            elif line.startswith('Domains:') and cert_name:
+                if hostname in line.split(':', 1)[1].split():
+                    return cert_name
+        return None
+
+    def _sync_access_files(self, c: Connection, tunnel: dict, conf_name: str) -> str | None:
+        """Uploads an htpasswd file when basic auth is configured.
+        Returns the remote auth_file path for the template, or None."""
+        auth_user = (tunnel.get('auth_user') or '').strip()
+        auth_pass = tunnel.get('auth_password') or ''
+        if not auth_user and not auth_pass:
+            return None
+        if not auth_user or not auth_pass:
+            self._log("⚠️ Basic auth needs both a username and a password — skipping.")
+            return None
+        if not re.fullmatch(r'[a-zA-Z0-9_.-]+', auth_user):
+            self._log(f"⚠️ Invalid auth username '{auth_user}' — skipping basic auth.")
+            return None
+        auth_file = f'/etc/nginx/htpasswd-{conf_name}'
+        try:
+            self._upload_config(c, htpasswd_line(auth_user, auth_pass) + '\n', auth_file)
+            self._log(f"Basic auth enabled for user '{auth_user}'.")
+            return auth_file
+        except Exception as e:
+            self._log(f"❌ Failed to write htpasswd file: {e}")
+            return None
+
     def _certbot_has_cert(self, c: Connection, hostname: str) -> bool:
         """True if certbot already holds a cert for the hostname. Prefers the
         root-owned wrapper; falls back to direct certbot on servers provisioned
@@ -781,14 +878,20 @@ class ServerProvisioner:
         """Writes the Nginx site + stream configs and firewall rules for one tunnel."""
         hostname = (tunnel.get('hostname') or '').strip()
         remote_port = str(tunnel.get('remote_port', '')).strip()
+        is_wildcard = hostname.startswith('*.')
 
-        if not self._HOSTNAME_RE.fullmatch(hostname or ''):
+        if is_wildcard:
+            valid = re.fullmatch(r'\*\.[a-zA-Z0-9.-]+', hostname or '')
+        else:
+            valid = self._HOSTNAME_RE.fullmatch(hostname or '')
+        if not valid:
             self._log(f"❌ Skipping tunnel with invalid hostname '{hostname}'.")
             return False
         if not remote_port.isdigit() or not (0 < int(remote_port) <= 65535):
             self._log(f"❌ Skipping {hostname}: invalid remote port '{remote_port}'.")
             return False
 
+        conf_name = self._conf_name(hostname)
         self._log(f"--- Syncing route for {hostname} (app port {remote_port}) ---")
 
         http_ports, stream_specs = self._parse_extra_ports(tunnel.get('extra_ports', ''))
@@ -835,11 +938,40 @@ class ServerProvisioner:
                 self._log(f"⚠️ Could not write rate-limit zone ({e}); "
                           "syncing without it.")
 
-        # Stage 1: ensure certificate exists before referencing it in the final config
-        if not self._ensure_certificate(c, hostname):
+        # Stage 1: ensure certificate exists before referencing it in the
+        # final config. Wildcards can't use HTTP-01: reuse an existing
+        # wildcard cert if one covers the hostname, else fall back to a
+        # plain-HTTP site.
+        ssl_enabled = True
+        cert_name = hostname
+        if is_wildcard:
+            cert_name = self._find_wildcard_cert(c, hostname)
+            if cert_name:
+                self._log(f"Using existing wildcard certificate '{cert_name}'.")
+            else:
+                ssl_enabled = False
+                self._log(f"⚠️ No certificate covers '{hostname}' — wildcard certs "
+                          "require DNS-01 validation, which certbot --nginx cannot do. "
+                          "Serving this route over plain HTTP until a wildcard cert "
+                          "is installed on the VPS (e.g. certbot certonly --manual "
+                          f"--preferred-challenges dns -d '{hostname}').")
+        elif not self._ensure_certificate(c, hostname):
             return False
 
-        # Stage 2: write the final HTTPS site config
+        # Stage 1b: edge access controls — htpasswd file when basic auth is set
+        auth_file = self._sync_access_files(c, tunnel, conf_name)
+
+        max_body = (tunnel.get('max_upload_size') or '').strip().lower()
+        if max_body and not re.fullmatch(r'\d+[kmg]|0', max_body):
+            self._log(f"⚠️ Invalid max upload size '{max_body}' — using Nginx default.")
+            max_body = ''
+
+        proxy_timeout = str(tunnel.get('proxy_timeout') or '').strip()
+        if proxy_timeout and not (proxy_timeout.isdigit() and 1 <= int(proxy_timeout) <= 86400):
+            self._log(f"⚠️ Invalid proxy timeout '{proxy_timeout}' — using Nginx default.")
+            proxy_timeout = ''
+
+        # Stage 2: write the final site config
         try:
             template = self.jinja_env.get_template('nginx_site.conf.j2')
             content = template.render(
@@ -850,8 +982,13 @@ class ServerProvisioner:
                 allowed_ips=allowed_ips,
                 rate_zone=rate_zone if zone_ok else '',
                 ipv6=ipv6,
+                ssl_enabled=ssl_enabled,
+                cert_name=cert_name,
+                max_body_size=max_body,
+                proxy_timeout=proxy_timeout,
+                auth_file=auth_file,
             )
-            site_path = f"/etc/nginx/sites-available/{hostname}"
+            site_path = f"/etc/nginx/sites-available/{conf_name}"
             self._upload_config(c, content, site_path)
             c.sudo(f'ln -sfn {site_path} /etc/nginx/sites-enabled/', hide=True)
             self._log(f"Site config written for {hostname}.")
@@ -866,7 +1003,7 @@ class ServerProvisioner:
             c.sudo(f'rm -f /etc/nginx/sites-available/{stale_zone}', warn=True, hide=True)
 
         # Stage 3: write raw stream (TCP/UDP) config if any extra stream ports exist
-        stream_path = f"/etc/nginx/streams-available/{hostname}"
+        stream_path = f"/etc/nginx/streams-available/{conf_name}"
         try:
             if stream_ports:
                 c.sudo('mkdir -p /etc/nginx/streams-available /etc/nginx/streams-enabled', hide=True)
@@ -878,8 +1015,8 @@ class ServerProvisioner:
                 self._log(f"Stream config written for {hostname} ({len(stream_ports)} port(s)).")
             else:
                 # Remove a stale stream config if the tunnel no longer defines stream ports
-                c.sudo(f'rm -f /etc/nginx/streams-available/{hostname}', warn=True, hide=True)
-                c.sudo(f'rm -f /etc/nginx/streams-enabled/{hostname}', warn=True, hide=True)
+                c.sudo(f'rm -f /etc/nginx/streams-available/{conf_name}', warn=True, hide=True)
+                c.sudo(f'rm -f /etc/nginx/streams-enabled/{conf_name}', warn=True, hide=True)
         except Exception as e:
             self._log(f"❌ Failed to write stream config for {hostname}: {e}")
             return False
@@ -917,6 +1054,7 @@ class ServerProvisioner:
                 zone = self._rate_zone_name(hostname)
                 c.sudo(f'rm -f /etc/nginx/sites-available/{zone}', warn=True, hide=True)
                 c.sudo(f'rm -f /etc/nginx/sites-enabled/{zone}', warn=True, hide=True)
+                c.sudo(f'rm -f /etc/nginx/htpasswd-{hostname}', warn=True, hide=True)
 
             manifest = "".join(f"{h}\n" for h in sorted(current_hostnames))
             self._upload_config(c, manifest, self.MANIFEST_PATH)

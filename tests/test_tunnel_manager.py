@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import time
+import tomllib
 
 import pytest
 
@@ -387,3 +388,138 @@ class TestStatusRendering:
         self._desired(manager)
         manager._transport_dead_since['srv1'] = time.time() - 1
  
+
+
+class TestNativeHealthCheck:
+    """frpc's native [proxies.healthCheck] — marks 'check failed' when the
+    local service stops listening and releases the remote port."""
+
+    def _proxies(self, manager, tunnel):
+        c = manager.controller
+        c.objects = {'srv1': make_server(), 'tun1': tunnel}
+        manager.desired_tunnels.add('tun1')
+        content = manager._build_frpc_config('srv1', '10.0.0.1', 'tok')
+        return {p['name']: p for p in tomllib.loads(content)['proxies']}
+
+    def test_main_proxy_has_healthcheck(self, manager):
+        main = self._proxies(manager, make_tunnel())['tun1']
+        assert main['healthCheck']['type'] == 'tcp'
+        assert main['healthCheck']['intervalSeconds'] == 5
+
+    def test_udp_proxies_skip_healthcheck(self, manager):
+        by_name = self._proxies(manager, make_tunnel(
+            extra_ports='udp:7881:localhost:7881, raw:7882:localhost:7882'))
+        assert 'healthCheck' in by_name['tun1-x7882']       # raw -> tcp probe
+        assert 'healthCheck' not in by_name['tun1-x7881']   # udp -> skipped
+
+    def test_tcp_range_checked_udp_range_skipped(self, manager):
+        by_name = self._proxies(manager, make_tunnel(
+            extra_ports='tcp:6000-6002:localhost:7000-7002,'
+                        'udp:50000-50020:localhost:50000-50020'))
+        assert 'healthCheck' in by_name['range:tun1-x6000']
+        assert 'healthCheck' not in by_name['range:tun1-x50000']
+
+    def test_check_failed_maps_to_warning(self, manager):
+        c = manager.controller
+        c.objects = {'srv1': make_server(), 'tun1': make_tunnel()}
+        manager.start_tunnel('tun1')
+        manager.frp_daemons['srv1']['api_up'] = True
+        manager.proxy_statuses = {'tun1': {'name': 'tun1', 'status': 'check failed'}}
+        status = manager.get_tunnel_statuses()['tun1']
+        assert status['status'] == 'warning'
+        assert 'not listening' in status['message']
+
+    def test_proxy_error_still_error(self, manager):
+        c = manager.controller
+        c.objects = {'srv1': make_server(), 'tun1': make_tunnel()}
+        manager.start_tunnel('tun1')
+        manager.frp_daemons['srv1']['api_up'] = True
+        manager.proxy_statuses = {'tun1': {'name': 'tun1', 'status': 'error',
+                                           'err': 'dial fail'}}
+        assert manager.get_tunnel_statuses()['tun1']['status'] == 'error'
+
+
+class TestRouteHealthAndStats:
+    """E2E HTTPS probe through the public hostname -> route_health/edge status."""
+
+    def _start(self, manager, tunnel=None):
+        c = manager.controller
+        c.objects = {'srv1': make_server(), 'tun1': tunnel or make_tunnel()}
+        manager.start_tunnel('tun1')
+        manager.frp_daemons['srv1']['api_up'] = True
+        manager.proxy_statuses = {'tun1': {'name': 'tun1', 'status': 'running'}}
+
+    def _head(self, monkeypatch, code):
+        import controllers.tunnel_manager as tm_mod
+
+        class Resp:
+            status_code = code
+        monkeypatch.setattr(tm_mod.requests, 'head', lambda *a, **k: Resp())
+
+    def test_latency_in_running_message(self, manager, monkeypatch):
+        self._head(monkeypatch, 200)
+        self._start(manager)
+        manager._check_route_health()
+        status = manager.get_tunnel_statuses()['tun1']
+        assert status['status'] == 'running'
+        assert 'ms' in status['message']
+
+    def test_502_marks_edge_status(self, manager, monkeypatch):
+        self._head(monkeypatch, 502)
+        self._start(manager)
+        manager._check_route_health()
+        status = manager.get_tunnel_statuses()['tun1']
+        assert status['status'] == 'edge'
+        assert '502' in status['message']
+
+    def test_unreachable_marks_edge_status(self, manager, monkeypatch):
+        import controllers.tunnel_manager as tm_mod
+
+        def boom(*a, **k):
+            raise tm_mod.requests.ConnectionError('refused')
+        monkeypatch.setattr(tm_mod.requests, 'head', boom)
+        self._start(manager)
+        manager._check_route_health()
+        status = manager.get_tunnel_statuses()['tun1']
+        assert status['status'] == 'edge'
+        assert 'unreachable' in status['message']
+
+    def test_401_counts_healthy(self, manager, monkeypatch):
+        """An auth-gated route still proves the whole path is alive."""
+        self._head(monkeypatch, 401)
+        self._start(manager)
+        manager._check_route_health()
+        assert manager.get_tunnel_statuses()['tun1']['status'] == 'running'
+
+    def test_wildcard_hostname_skipped(self, manager, monkeypatch):
+        import controllers.tunnel_manager as tm_mod
+
+        def boom(*a, **k):
+            raise AssertionError('wildcard route must not be probed')
+        monkeypatch.setattr(tm_mod.requests, 'head', boom)
+        self._start(manager, make_tunnel(hostname='*.lab.example.com'))
+        manager._check_route_health()
+        assert manager.route_health == {}
+
+    def test_drop_count_in_running_message(self, manager, monkeypatch):
+        self._head(monkeypatch, 200)
+        self._start(manager)
+        manager.tunnel_stats['tun1'] = {'drops': 3, 'last_drop': time.time()}
+        manager._check_route_health()
+        assert '3 drops' in manager.get_tunnel_statuses()['tun1']['message']
+
+
+class TestUnprovisionedGate:
+    def test_start_refuses_unprovisioned_server(self, manager):
+        c = manager.controller
+        c.objects = {'srv1': make_server(provisioned=False), 'tun1': make_tunnel()}
+        ok, msg = manager.start_tunnel('tun1')
+        assert not ok
+        assert 'not been provisioned' in msg
+
+    def test_local_route_allowed_unprovisioned(self, manager):
+        c = manager.controller
+        c.objects = {'srv1': make_server(provisioned=False),
+                     'tun1': make_tunnel(route_type='local')}
+        ok, msg = manager.start_tunnel('tun1')
+        assert ok, msg

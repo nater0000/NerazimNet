@@ -18,13 +18,15 @@ class DashboardView(ctk.CTkFrame):
 
     # Distinct glyph per state — shape carries meaning even before the
     # tinted text registers.
-    _STATUS_GLYPHS = {'running': '✔', 'starting': '●', 'error': '✖',
+    _STATUS_GLYPHS = {'running': '✔', 'warning': '◐', 'edge': '▲',
+                      'starting': '●', 'error': '✖',
                       'managed': '◆', 'stopped': '○'}
-    _STATUS_PAL = {'running': 'status_ok', 'starting': 'status_warn',
-                   'error': 'status_err', 'managed': 'info',
-                   'stopped': 'fg_dim'}
-    _STATUS_RANK = {"running": 0, "starting": 1, "error": 2,
-                    "managed": 3, "stopped": 4}
+    _STATUS_PAL = {'running': 'status_ok', 'warning': 'status_warn',
+                   'edge': 'status_edge', 'starting': 'status_warn',
+                   'error': 'status_err', 'managed': 'fg_dim',
+                   'stopped': 'info'}
+    _STATUS_RANK = {"running": 0, "warning": 1, "edge": 2, "error": 3,
+                    "starting": 4, "managed": 5, "stopped": 6}
     _SORT_LABELS = {"name": "Server / Tunnel", "status": "Status",
                     "route": "Route"}
 
@@ -215,10 +217,12 @@ class DashboardView(ctk.CTkFrame):
         self._legend_word_labels = []
         legend_items = [
             ("status_ok", "✔", "Running", "Run"),
-            ("status_warn", "●", "Starting", "Start"),
+            ("status_warn", "◐", "Local Service Down", "Local Down"),
+            ("status_edge", "▲", "Public Route Issue", "Route Issue"),
             ("status_err", "✖", "Error", "Err"),
-            ("fg_dim", "○", "Stopped", "Stop"),
-            ("info", "◆", "Managed Elsewhere", "Managed"),
+            ("status_warn", "●", "Starting", "Start"),
+            ("info", "○", "Stopped", "Stop"),
+            ("fg_dim", "◆", "Managed Elsewhere", "Managed"),
         ]
         for color_key, glyph, text, short in legend_items:
             item_frame = ctk.CTkFrame(self.legend_frame, fg_color="transparent")
@@ -435,11 +439,11 @@ class DashboardView(ctk.CTkFrame):
     # ------------------------------------------------------------------
 
     def _status_key(self, tunnel_id: str) -> str:
-        """Effective status for coloring: running/starting/error/
-        managed/stopped. Transitional messages ride on the stopped key."""
+        """Effective status for coloring: running/warning/edge/starting/
+        error/managed/stopped. Transitional messages ride on the stopped key."""
         obj = self.current_statuses.get(tunnel_id, {})
         key = obj.get('status', 'stopped')
-        if key in ('running', 'error'):
+        if key in ('running', 'warning', 'edge', 'error'):
             return key
         if key == 'disabled':
             return 'managed'
@@ -464,19 +468,21 @@ class DashboardView(ctk.CTkFrame):
         key = self._status_key(tunnel_id)
         # '■' not '⏹' — U+23F9 is missing from the stock font and renders
         # as a tofu box; U+25A0 is always present.
-        return {'managed': '·', 'running': '■', 'starting': '■'
+        return {'managed': '·', 'running': '■', 'warning': '■',
+                'edge': '■', 'starting': '■'
                 }.get(key, '▶')
 
     def _toggle_role(self, tunnel_id: str) -> str:
         """Semantic button color: green starts, red stops, gray no-ops."""
         key = self._status_key(tunnel_id)
         return {'managed': 'secondary', 'running': 'danger',
+                'warning': 'danger', 'edge': 'danger',
                 'starting': 'danger'}.get(key, 'success')
 
     def _toggle_img(self, tunnel_id: str):
         """PNG icon for the row toggle — NydusNet used real icons."""
         key = self._status_key(tunnel_id)
-        name = 'stop' if key in ('running', 'starting') else 'start'
+        name = 'stop' if key in ('running', 'warning', 'edge', 'starting') else 'start'
         return self.solid_images.get(name)
 
 

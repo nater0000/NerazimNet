@@ -733,11 +733,12 @@ class TunnelDialog(BaseDialog):
         # Determine initial type
         initial_type = self.initial_data.get("route_type", "tunnel")
         self.route_type_var = ctk.StringVar(
-            value="Local VPS Service" if initial_type == "local" else "Tunnel to Device")
+            value={"local": "Local VPS Service",
+                   "wildcard": "Wildcard Ingress"}.get(initial_type, "Tunnel to Device"))
 
         type_frame = ctk.CTkFrame(form_frame, fg_color="transparent")
         type_frame.grid(row=row, column=1, padx=10, pady=5, sticky="w")
-        for label in ("Tunnel to Device", "Local VPS Service"):
+        for label in ("Tunnel to Device", "Local VPS Service", "Wildcard Ingress"):
             ttk.Radiobutton(
                 type_frame, text=label, value=label, variable=self.route_type_var,
                 command=lambda: self._on_type_change(self.route_type_var.get())
@@ -844,6 +845,38 @@ class TunnelDialog(BaseDialog):
              self.rate_limit_entry.bind("<Enter>", lambda e, text=tooltip_text: self.tooltip.schedule_show(e, text))
              self.rate_limit_entry.bind("<Leave>", self.tooltip.schedule_hide)
 
+        # --- Upload / Timeout limits (Nginx) ---
+        row += 1
+        _lbl(form_frame, text="Max Upload Size:").grid(row=row, column=0, padx=10, pady=5, sticky="w")
+        self._upload_values = ["Nginx Default (1 MB)", "10 MB", "100 MB", "1 GB", "Unlimited"]
+        self.max_upload_menu = ttk.Combobox(form_frame, values=self._upload_values,
+                                            state="readonly")
+        self.max_upload_menu.grid(row=row, column=1, padx=10, pady=5, sticky="ew")
+
+        row += 1
+        _lbl(form_frame, text="Proxy Timeout (s):").grid(row=row, column=0, padx=10, pady=5, sticky="w")
+        self.proxy_timeout_entry = PlaceholderEntry(
+            form_frame, placeholder="e.g., '300' (blank = Nginx default)")
+        self.proxy_timeout_entry.grid(row=row, column=1, padx=10, pady=5, sticky="ew")
+        if self.tooltip:
+             tooltip_text = ("Seconds Nginx waits for a response.\n"
+                             "Raise for long-running requests (LLM streams, large exports).")
+             self.proxy_timeout_entry.bind("<Enter>", lambda e, text=tooltip_text: self.tooltip.schedule_show(e, text))
+             self.proxy_timeout_entry.bind("<Leave>", self.tooltip.schedule_hide)
+
+        # --- Access Protection ---
+        row += 1
+        _lbl(form_frame, text="Auth User:").grid(row=row, column=0, padx=10, pady=5, sticky="w")
+        self.auth_user_entry = PlaceholderEntry(
+            form_frame, placeholder="Optional — enables password prompt")
+        self.auth_user_entry.grid(row=row, column=1, padx=10, pady=5, sticky="ew")
+
+        row += 1
+        _lbl(form_frame, text="Auth Password:").grid(row=row, column=0, padx=10, pady=5, sticky="w")
+        self.auth_pass_entry = PlaceholderEntry(
+            form_frame, show="*", placeholder="Required if Auth User is set")
+        self.auth_pass_entry.grid(row=row, column=1, padx=10, pady=5, sticky="ew")
+
         # --- Auto Start ---
         row += 1
         self.auto_start_var = ctk.StringVar(value="on")
@@ -864,6 +897,12 @@ class TunnelDialog(BaseDialog):
         self.extra_ports_entry.insert(0, self.initial_data.get("extra_ports", ""))
         self.allowed_ips_entry.insert(0, self.initial_data.get("allowed_ips", ""))
         self.rate_limit_entry.insert(0, self.initial_data.get("rate_limit", ""))
+        self.proxy_timeout_entry.insert(0, str(self.initial_data.get("proxy_timeout") or ""))
+        self.auth_user_entry.insert(0, self.initial_data.get("auth_user", ""))
+        self.auth_pass_entry.insert(0, self.initial_data.get("auth_password", ""))
+        self.max_upload_menu.set(
+            {"10m": "10 MB", "100m": "100 MB", "1g": "1 GB", "0": "Unlimited"}
+            .get(str(self.initial_data.get("max_upload_size") or ""), "Nginx Default (1 MB)"))
         
         # Set server dropdown
         initial_server_id = self.initial_data.get("server_id")
@@ -944,7 +983,8 @@ class TunnelDialog(BaseDialog):
     def _on_type_change(self, value):
         """Updates UI elements based on selected route type."""
         is_local = (value == "Local VPS Service")
-        
+        is_wildcard = (value == "Wildcard Ingress")
+
         if is_local:
             # Local Route Mode
             self.port_label.configure(text="App Port (VPS):")
@@ -963,11 +1003,18 @@ class TunnelDialog(BaseDialog):
             self.auto_start_check.configure(state="normal") 
 
         else:
-            # Tunnel Mode
+            # Tunnel / Wildcard Ingress Mode (both proxy to a local destination)
             self.port_label.configure(text="Remote Port:")
             if self.tooltip:
                  tooltip_text = "The port the *server* will listen on. Must be unique."
                  self.remote_port_entry.bind("<Enter>", lambda e, text=tooltip_text: self.tooltip.schedule_show(e, text))
+
+            if is_wildcard:
+                self.hostname_entry.set_placeholder("e.g., '*.lab.example.com'")
+                self.local_dest_entry.set_placeholder("e.g., '127.0.0.1:80' (local Traefik/Nginx)")
+            else:
+                self.hostname_entry.set_placeholder("e.g., 'app.example.com'")
+                self.local_dest_entry.set_placeholder("e.g., 'localhost:8080'")
 
             # Show Tunnel-specific fields
             self.client_label.grid()
@@ -1014,15 +1061,27 @@ class TunnelDialog(BaseDialog):
         server_name = self.server_menu.get()
         auto_start = self.auto_start_var.get() == "on"
         
-        route_mode = "local" if self.route_type_var.get() == "Local VPS Service" else "tunnel"
+        route_mode = {"Local VPS Service": "local",
+                      "Wildcard Ingress": "wildcard"}.get(self.route_type_var.get(), "tunnel")
 
         # --- Validation ---
         if not hostname:
              ErrorDialog(self, title="Input Error", message="Hostname cannot be empty.")
              return
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.\-]*", hostname):
+        if route_mode == "wildcard" and not hostname.startswith("*."):
              ErrorDialog(self, title="Input Error",
-                         message="Hostname may only contain letters, digits, dots and dashes.")
+                         message="Wildcard Ingress requires a hostname like '*.lab.example.com'.")
+             return
+        if route_mode != "wildcard" and hostname.startswith("*."):
+             ErrorDialog(self, title="Input Error",
+                         message="A '*.hostname' requires the Wildcard Ingress route type.")
+             return
+        host_pattern = r"\*\.[A-Za-z0-9][A-Za-z0-9.\-]*" if route_mode == "wildcard" \
+                       else r"[A-Za-z0-9][A-Za-z0-9.\-]*"
+        if not re.fullmatch(host_pattern, hostname):
+             ErrorDialog(self, title="Input Error",
+                         message="Hostname may only contain letters, digits, dots and dashes"
+                                 + (" (plus a leading '*.')" if route_mode == "wildcard" else "") + ".")
              return
         if not server_name or server_name == "No servers configured":
              ErrorDialog(self, title="Input Error", message="A server must be selected.")
@@ -1061,6 +1120,23 @@ class TunnelDialog(BaseDialog):
                                     "positive number for requests/second.")
                 return
 
+        proxy_timeout = self.proxy_timeout_entry.get().strip()
+        if proxy_timeout and not (proxy_timeout.isdigit() and 1 <= int(proxy_timeout) <= 86400):
+             ErrorDialog(self, title="Input Error",
+                         message="Proxy Timeout must be a number of seconds (1-86400).")
+             return
+
+        auth_user = self.auth_user_entry.get().strip()
+        auth_pass = self.auth_pass_entry.get()
+        if bool(auth_user) != bool(auth_pass):
+             ErrorDialog(self, title="Input Error",
+                         message="Basic auth needs both an Auth User and an Auth Password (or neither).")
+             return
+        if auth_user and not re.fullmatch(r"[a-zA-Z0-9_.\-]+", auth_user):
+             ErrorDialog(self, title="Input Error",
+                         message="Auth User may only contain letters, digits, '_', '.', '-'.")
+             return
+
         server_id = self.servers_map.get(server_name)
         if not server_id:
              ErrorDialog(self, title="Internal Error", message="Could not map server name to an ID.")
@@ -1069,7 +1145,7 @@ class TunnelDialog(BaseDialog):
         # Prepare Result Dict
         self.result = self.initial_data.copy()
         
-        if route_mode == "tunnel":
+        if route_mode != "local":
             local_dest = self.local_dest_entry.get().strip()
             client_name = self.client_menu.get()
             
@@ -1112,10 +1188,19 @@ class TunnelDialog(BaseDialog):
             "extra_ports": self.extra_ports_entry.get().strip(), # public:local pairs (comma separated)
             "allowed_ips": allowed_ips_raw,
             "rate_limit": rate_limit_raw,
+            "max_upload_size": {"10 MB": "10m", "100 MB": "100m", "1 GB": "1g",
+                                "Unlimited": "0"}.get(self.max_upload_menu.get(), ""),
+            "proxy_timeout": proxy_timeout,
+            "auth_user": auth_user,
+            "auth_password": auth_pass,
             "route_type": route_mode # New Field
         })
 
-        self._check_dns_async(hostname, server_id)
+        if route_mode == "wildcard":
+            # Can't probe a literal '*.domain' — skip the DNS sanity check.
+            pass
+        else:
+            self._check_dns_async(hostname, server_id)
 
         self.grab_release()
         self.destroy()

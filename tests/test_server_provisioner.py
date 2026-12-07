@@ -14,9 +14,15 @@ class FakeResult:
 class FakeConnection:
     """Records run/sudo commands; answers 'uname -m' with a canned arch."""
 
-    def __init__(self, machine='x86_64'):
+    def __init__(self, machine='x86_64', certbot_certificates='',
+                 ss_tcp='tcp LISTEN 0 4096 0.0.0.0:7000',
+                 ss_udp='udp UNCONN 0 0 0.0.0.0:7000'):
         self.machine = machine
+        self.certbot_certificates = certbot_certificates
+        self.ss_tcp = ss_tcp
+        self.ss_udp = ss_udp
         self.commands = []
+        self.uploads = {}  # remote_path -> content
 
     def run(self, cmd, **kwargs):
         self.commands.append(cmd)
@@ -24,10 +30,37 @@ class FakeConnection:
             return FakeResult(stdout=f'{self.machine}\n')
         if '--version' in cmd:
             return FakeResult(ok=False)  # force install path
+        if 'ss -tln' in cmd:
+            return FakeResult(stdout=self.ss_tcp)
+        if 'ss -uln' in cmd:
+            return FakeResult(stdout=self.ss_udp)
         return FakeResult()
 
     def sudo(self, cmd, **kwargs):
         self.commands.append(cmd)
+        if cmd.startswith('certbot certificates'):
+            # Route sync's cert check pipes through grep; the wildcard
+            # lineage lookup doesn't. Answer each shape separately.
+            if 'grep' in cmd:
+                return FakeResult(ok=True)  # "certificate already exists"
+            return FakeResult(stdout=self.certbot_certificates)
+        if 'cert-name' in cmd:
+            # Emulate the wrapper: lineage name covering the hostname,
+            # parsed from certbot_certificates.
+            host = cmd.rsplit("'", 2)[-2] if "'" in cmd else ''
+            cert_name = None
+            for line in self.certbot_certificates.splitlines():
+                line = line.strip()
+                if line.startswith('Certificate Name:'):
+                    cert_name = line.split(':', 1)[1].strip()
+                elif line.startswith('Domains:') and cert_name:
+                    if host in line.split(':', 1)[1].split():
+                        return FakeResult(stdout=cert_name + '\n')
+            return FakeResult(stdout='')
+        return FakeResult()
+
+    def put(self, file_obj, remote=None):
+        self.uploads[remote] = file_obj.read().decode('utf-8')
         return FakeResult()
 
 
@@ -190,3 +223,161 @@ class TestUploadConfigStaging:
         stage = cp_cmds[0].split()[1]
         assert stage != '/tmp/nerazimnet-x.conf'
         assert stage.startswith('/tmp/nerazimnet-x.conf.')
+
+
+def _render_site(provisioner, **overrides):
+    """Render nginx_site.conf.j2 with all params defaulted; tests override."""
+    params = dict(hostname='app.example.com', remote_port=8443,
+                  http_extra_ports=[], server_ip='1.2.3.4',
+                  allowed_ips=None, rate_zone='', ipv6=True,
+                  ssl_enabled=True, cert_name='app.example.com',
+                  max_body_size='', proxy_timeout='', auth_file=None)
+    params.update(overrides)
+    return provisioner.jinja_env.get_template('nginx_site.conf.j2').render(**params)
+
+
+class TestNginxSiteTemplate:
+    def test_defaults_emit_no_extras(self, provisioner):
+        content = _render_site(provisioner)
+        assert 'client_max_body_size' not in content
+        assert 'auth_basic' not in content
+        assert 'deny all' not in content
+        assert 'listen 443 ssl;' in content
+        assert 'return 301 https://' in content
+        assert '/etc/letsencrypt/live/app.example.com/' in content
+
+    def test_max_body_and_timeout_render(self, provisioner):
+        content = _render_site(provisioner, max_body_size='100m',
+                               proxy_timeout='300')
+        assert 'client_max_body_size 100m;' in content
+        assert 'proxy_read_timeout 300s;' in content
+
+    def test_access_controls(self, provisioner):
+        content = _render_site(provisioner, allowed_ips=['1.2.3.4'],
+                               auth_file='/etc/nginx/htpasswd-app.example.com')
+        assert 'allow 1.2.3.4;' in content
+        assert 'deny all;' in content
+        assert 'auth_basic "Restricted";' in content
+        assert 'auth_basic_user_file /etc/nginx/htpasswd-app.example.com;' in content
+
+    def test_http_only_when_ssl_disabled(self, provisioner):
+        content = _render_site(provisioner, ssl_enabled=False)
+        assert 'listen 443 ssl;' not in content
+        assert 'return 301 https://' not in content
+        assert 'listen 80;' in content
+        assert 'proxy_pass http://127.0.0.1:8443;' in content
+
+    def test_cert_name_override(self, provisioner):
+        content = _render_site(provisioner, hostname='*.lab.example.com',
+                               cert_name='lab.example.com')
+        assert '/etc/letsencrypt/live/lab.example.com/fullchain.pem' in content
+        assert 'server_name *.lab.example.com;' in content
+
+    def test_ipv6_disabled_by_param(self, provisioner):
+        content = _render_site(provisioner, ipv6=False)
+        assert 'listen [::]:443 ssl;' not in content
+
+
+class TestParseAllowedIps:
+    def test_valid_ips(self, provisioner):
+        valid, rejected = provisioner._parse_allowed_ips('1.2.3.4, 10.0.0.0/8')
+        assert valid == ['1.2.3.4', '10.0.0.0/8']
+        assert rejected == []
+
+    def test_invalid_rejected(self, provisioner):
+        valid, rejected = provisioner._parse_allowed_ips('not-an-ip, 1.2.3.4')
+        assert valid == ['1.2.3.4']
+        assert rejected == ['not-an-ip']
+
+
+class TestWildcardCertDiscovery:
+    def test_finds_covering_cert_lineage(self, provisioner):
+        certs = (
+            "  Certificate Name: lab.example.com\n"
+            "    Domains: lab.example.com *.lab.example.com\n"
+            "  Certificate Name: other.com\n"
+            "    Domains: other.com\n"
+        )
+        conn = FakeConnection(certbot_certificates=certs)
+        assert provisioner._find_wildcard_cert(conn, '*.lab.example.com') == 'lab.example.com'
+
+    def test_no_match_returns_none(self, provisioner):
+        certs = "  Certificate Name: app.example.com\n    Domains: app.example.com\n"
+        conn = FakeConnection(certbot_certificates=certs)
+        assert provisioner._find_wildcard_cert(conn, '*.lab.example.com') is None
+
+
+class TestConfName:
+    def test_wildcard_sanitized(self, provisioner):
+        assert provisioner._conf_name('*.lab.example.com') == 'wildcard.lab.example.com'
+
+    def test_plain_hostname_unchanged(self, provisioner):
+        assert provisioner._conf_name('app.example.com') == 'app.example.com'
+
+
+class TestSyncSingleRoute:
+    def _route(self, **kw):
+        route = {'hostname': 'app.example.com', 'remote_port': 8443,
+                 'route_type': 'tunnel'}
+        route.update(kw)
+        return route
+
+    def _find_upload(self, conn, needle):
+        """Staged uploads are keyed by random /tmp names — match by content."""
+        return next((c for c in conn.uploads.values() if needle in c), None)
+
+    def test_https_route_uploads_site(self, provisioner):
+        conn = FakeConnection()
+        assert provisioner._sync_single_route(conn, self._route(), server_ip='1.2.3.4')
+        site = self._find_upload(conn, 'server_name app.example.com')
+        assert site and 'listen 443 ssl;' in site
+
+    def test_wildcard_without_cert_renders_http_only(self, provisioner):
+        conn = FakeConnection()  # no certs -> cert-name returns empty
+        assert provisioner._sync_single_route(
+            conn, self._route(hostname='*.lab.example.com'), server_ip='1.2.3.4')
+        site = self._find_upload(conn, 'server_name *.lab.example.com')
+        assert site
+        assert 'listen 443' not in site
+        assert 'proxy_pass http://127.0.0.1:8443;' in site
+
+    def test_basic_auth_uploads_htpasswd(self, provisioner):
+        conn = FakeConnection()
+        assert provisioner._sync_single_route(
+            conn, self._route(auth_user='admin', auth_password='s3cret'),
+            server_ip='1.2.3.4')
+        ht = self._find_upload(conn, 'admin:$apr1$')
+        assert ht
+        site = self._find_upload(conn, 'server_name app.example.com')
+        assert 'auth_basic_user_file /etc/nginx/htpasswd-app.example.com;' in site
+
+    def test_basic_auth_requires_user_and_password(self, provisioner):
+        conn = FakeConnection()
+        assert provisioner._sync_single_route(
+            conn, self._route(auth_user='admin'), server_ip='1.2.3.4')
+        assert self._find_upload(conn, '$apr1$') is None
+        site = self._find_upload(conn, 'server_name app.example.com')
+        assert 'auth_basic' not in site
+
+
+class TestVerifyFrpsEndpoint:
+    def test_listeners_and_reachability_ok(self, provisioner, monkeypatch):
+        conn = FakeConnection()
+        monkeypatch.setattr('socket.create_connection', lambda *a, **k: None)
+        assert provisioner._verify_frps_endpoint(conn)
+
+    def test_missing_tcp_listener_fails(self, provisioner, monkeypatch):
+        conn = FakeConnection(ss_tcp='')
+        monkeypatch.setattr('socket.create_connection', lambda *a, **k: None)
+        assert not provisioner._verify_frps_endpoint(conn)
+        assert any('not listening' in m for m in provisioner.log_output)
+
+    def test_unreachable_warns_but_is_not_fatal(self, provisioner, monkeypatch):
+        """Provider-firewall drops can't be fixed from inside the VPS — the
+        check logs a loud warning but doesn't fail provisioning."""
+        conn = FakeConnection()
+        def refuse(*a, **k):
+            raise OSError('refused')
+        monkeypatch.setattr('socket.create_connection', refuse)
+        assert provisioner._verify_frps_endpoint(conn)
+        assert any('NOT reachable' in m for m in provisioner.log_output)

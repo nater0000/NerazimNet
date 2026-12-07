@@ -24,7 +24,7 @@ class SettingsView(ctk.CTkFrame):
         self.tab_view = ttk.Notebook(self)
         self.tab_view.grid(row=0, column=0, padx=10, pady=10, sticky="nsew") # Grid row=0
         self._tabs = {}
-        for name in ("Devices", "SSH Keys", "Password", "Appearance"):
+        for name in ("Devices", "SSH Keys", "DNS", "Password", "Appearance"):
             tab = ttk.Frame(self.tab_view)
             self.tab_view.add(tab, text=name)
             self._tabs[name] = tab
@@ -32,6 +32,7 @@ class SettingsView(ctk.CTkFrame):
         # Create the static content (widgets) for each tab
         self._create_devices_tab()
         self._create_ssh_keys_tab()
+        self._create_dns_tab()
         self._create_password_tab()
         self._create_appearance_tab()
 
@@ -58,6 +59,7 @@ class SettingsView(ctk.CTkFrame):
         # Load data for the visible tabs
         self._load_devices_data()
         self._load_ssh_keys_data()
+        self._load_dns_data()
         self._load_security_data()
         self._load_appearance_data() # Update appearance menu setting
 
@@ -246,6 +248,51 @@ class SettingsView(ctk.CTkFrame):
         self.pub_key_entry.insert(0, pub_path)
         self._save_ssh_keys_action(passphrase=passphrase)
 
+    # --- DNS Tab ---
+    def _create_dns_tab(self):
+        tab = self._tabs["DNS"]
+
+        dns_frame = ctk.CTkFrame(tab)
+        dns_frame.pack(fill="x", padx=10, pady=10)
+        dns_frame.grid_columnconfigure(1, weight=1)
+
+        ctk_label(dns_frame, text="Cloudflare DNS Sync (optional)",
+                  font=ctk.CTkFont(size=14, weight="bold")).grid(
+            row=0, column=0, columnspan=2, padx=10, pady=(10, 5), sticky="w")
+        ctk_label(dns_frame,
+                  text="With an API token (Zone.DNS edit permission), saving a tunnel\n"
+                       "auto-creates its A record pointing at the server. Leave blank to\n"
+                       "keep using wildcard or manually-managed DNS — nothing changes.",
+                  font=ctk.CTkFont(size=12), text_color="gray",
+                  justify="left").grid(row=1, column=0, columnspan=2, padx=10, pady=(0, 10), sticky="w")
+
+        ctk_label(dns_frame, text="API Token:").grid(row=2, column=0, padx=10, pady=5, sticky="w")
+        self.cf_token_entry = PlaceholderEntry(
+            dns_frame, show="*", placeholder="Blank = disabled")
+        self.cf_token_entry.grid(row=2, column=1, padx=10, pady=5, sticky="ew")
+
+        btn_row = ctk.CTkFrame(dns_frame, fg_color="transparent")
+        btn_row.grid(row=3, column=0, columnspan=2, pady=(10, 10), sticky="w")
+        ttk.Button(btn_row, text="Save", style="primary.TButton",
+                   command=self._save_dns_action).pack(side="left", padx=(10, 5))
+        self.dns_status_label = ctk_label(btn_row, text="", font=ctk.CTkFont(size=11))
+        self.dns_status_label.pack(side="left", padx=10)
+
+    def _load_dns_data(self):
+        creds = self.controller.get_automation_credentials() or {}
+        self.cf_token_entry.delete(0, "end")
+        token = creds.get('cloudflare_api_token', '')
+        if token:
+            self.cf_token_entry.insert(0, token)
+        self.dns_status_label.configure(
+            text="Enabled" if token else "Disabled (manual DNS)",
+            text_color=tk_color("status_ok") if token else tk_color("fg_dim"))
+
+    def _save_dns_action(self):
+        token = self.cf_token_entry.get().strip()
+        self.controller.set_credential('cloudflare_api_token', token)
+        self._load_dns_data()
+
     # --- Password Tab ---
     def _create_password_tab(self):
         tab = self._tabs["Password"]
@@ -329,7 +376,7 @@ class SettingsView(ctk.CTkFrame):
         scale_row = ctk.CTkFrame(appearance_frame, fg_color="transparent")
         scale_row.pack(fill="x")
         ctk_label(scale_row, text="UI Scale:").pack(side="left", padx=10, pady=10)
-        self._scale_values = ["100%", "125%", "150%", "175%", "200%"]
+        self._scale_values = ["75%", "85%", "90%", "100%", "125%", "150%", "175%", "200%"]
         self.scale_menu = ttk.Combobox(scale_row, values=self._scale_values,
                                      state="readonly", width=8)
         self.scale_menu.bind(
@@ -344,7 +391,7 @@ class SettingsView(ctk.CTkFrame):
          current_mode = ctk.get_appearance_mode()
          self.appearance_menu.set(current_mode)
          try:
-             scale = int(self.controller.get_setting('ui_scale', 100) or 100)
+             scale = int(self.controller.get_local_setting('ui_scale', 100) or 100)
          except (TypeError, ValueError, AttributeError):
              scale = 100
          self.scale_menu.set(f"{scale}%")

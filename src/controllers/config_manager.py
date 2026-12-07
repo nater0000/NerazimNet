@@ -538,6 +538,67 @@ class ConfigManager:
                 passphrase=passphrase)
             logging.info("Encrypted the app-managed SSH private key at rest.")
 
+    def set_credential(self, key: str, value: str):
+        """Merges a single key into the encrypted credentials file.
+
+        Empty values delete the key (e.g. clearing an API token turns the
+        feature fully off again).
+        """
+        if not self._master_password:
+            logging.error("Cannot update credentials: configuration is locked.")
+            return
+        new_data = dict(self._credentials or {})
+        if value:
+            new_data[key] = value
+        else:
+            new_data.pop(key, None)
+        try:
+            creds_bytes = json.dumps(new_data, indent=2).encode('utf-8')
+            encrypted_creds = self.crypto_manager.encrypt_data(creds_bytes, self._master_password)
+            _atomic_write(self.credentials_file, encrypted_creds)
+            self._credentials = new_data
+        except Exception as e:
+            logging.error(f"Failed to save credentials file: {e}", exc_info=True)
+
+    # --- Per-device settings (never synced) ---
+    # Synced settings live in the 'app-settings' object inside SyncData and
+    # propagate to every device. Preferences that are inherently per-machine —
+    # UI scale, window geometry — must live OUTSIDE the Syncthing folder or
+    # one device's choice silently overrides the others.
+    @property
+    def _local_settings_file(self) -> str:
+        return os.path.join(get_app_data_dir(), 'local_settings.json')
+
+    def _load_local_settings(self) -> dict:
+        if getattr(self, '_local_settings', None) is None:
+            self._local_settings = {}
+            try:
+                with open(self._local_settings_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    self._local_settings = data
+            except (OSError, ValueError):
+                pass
+        return self._local_settings
+
+    def get_local_setting(self, key: str, default=None):
+        """Returns a device-local preference, or the synced app-setting of
+        the same name as a migration fallback (previously these synced —
+        honor an existing choice once, then the local value wins)."""
+        local = self._load_local_settings()
+        if key in local:
+            return local[key]
+        return self.get_setting(key, default)
+
+    def set_local_setting(self, key: str, value):
+        local = self._load_local_settings()
+        local[key] = value
+        try:
+            _atomic_write(self._local_settings_file,
+                          json.dumps(local, indent=2).encode('utf-8'))
+        except Exception as e:
+            logging.error(f"Failed to save local settings: {e}", exc_info=True)
+
     def get_or_create_frp_token(self) -> str | None:
         """Returns the FRP auth token, generating and persisting one if needed."""
         if not self._master_password:

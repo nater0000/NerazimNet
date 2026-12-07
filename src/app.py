@@ -14,6 +14,7 @@ from PIL import Image
 from tkinter import PhotoImage
 import re # Added for password validation in handle_first_run
 import secrets
+import socket
 
 # --- Controllers ---
 from controllers.config_manager import ConfigManager
@@ -22,6 +23,7 @@ from controllers.tunnel_manager import TunnelManager
 from utils.crypto import CryptoManager
 from utils.version import get_version, get_frp_version
 from utils.staging import reset_firewall_rules
+from utils.dns import sync_tunnel_dns
 from controllers.server_provisioner import ServerProvisioner
 from utils.paths import get_app_data_dir
 
@@ -1067,9 +1069,11 @@ class App(ctk.CTk):
         except Exception as e:
             logging.debug(f"Failed to restore appearance mode: {e}")
         try:
-            saved_scale = self.get_setting('ui_scale', 100)
-            if saved_scale and int(saved_scale) != 100:
-                self.set_ui_scale(int(saved_scale))
+            # Local (per-device) first; the legacy synced value seeds it once.
+            saved_scale = self.get_local_setting('ui_scale', 100)
+            # Always apply — even 100% must override Tk/CTk's auto DPI
+            # scaling so the default density is identical on every display.
+            self.set_ui_scale(int(saved_scale or 100))
         except (TypeError, ValueError) as e:
             logging.debug(f"Failed to restore ui_scale: {e}")
 
@@ -1270,22 +1274,34 @@ class App(ctk.CTk):
             except Exception as e:
                 logging.debug(f"Failed to persist appearance mode: {e}")
 
+    # UI scale is a fraction of a fixed 96-DPI baseline — NOT of the
+    # auto-detected display DPI. On high-DPI displays Tk/CTk already
+    # autoscale (~1.5-2.5x), so measuring "100%" from that baseline makes
+    # the same setting render much larger on some machines. Anchoring to
+    # 96dpi keeps a given percent identical on every display; the user
+    # dials density up/down from there.
+    _TK_SCALING_BASE = 96.0 / 72.0  # pixels-per-point at standard 96 DPI
+
     def set_ui_scale(self, percent):
         """Scales all text/widgets — Tk 'scaling' for ttk/fonts and CTk's
-        widget scaling for its own widgets. percent: 100-200."""
+        widget scaling for its own widgets. percent: 75-200 (clamped)."""
         try:
             factor = max(0.75, min(3.0, float(percent) / 100.0))
         except (TypeError, ValueError):
             factor = 1.0
         logging.info(f"Setting UI scale to {factor:.2f}x")
         try:
+            # Stop CTk's auto DPI tracking from overriding our explicit
+            # scale when the window moves between monitors.
+            ctk.deactivate_automatic_dpi_awareness()
+        except Exception as e:
+            logging.debug(f"dpi-awareness deactivate failed: {e}")
+        try:
             ctk.set_widget_scaling(factor)
         except Exception as e:
             logging.debug(f"ctk widget scaling failed: {e}")
         try:
-            if not hasattr(self, '_base_tk_scaling'):
-                self._base_tk_scaling = float(self.tk.call('tk', 'scaling'))
-            self.tk.call('tk', 'scaling', self._base_tk_scaling * factor)
+            self.tk.call('tk', 'scaling', self._TK_SCALING_BASE * factor)
         except Exception as e:
             logging.debug(f"tk scaling failed: {e}")
         try:
@@ -1302,11 +1318,12 @@ class App(ctk.CTk):
                     cb()
                 except Exception as e:
                     logging.debug(f"scale tag refresh failed: {e}")
-        if self.is_unlocked:
-            try:
-                self.config_manager.set_setting('ui_scale', int(percent))
-            except Exception as e:
-                logging.debug(f"Failed to persist ui_scale: {e}")
+        try:
+            # Per-device, not synced — screen density is a property of this
+            # machine's display, not a shared preference.
+            self.config_manager.set_local_setting('ui_scale', int(percent))
+        except Exception as e:
+            logging.debug(f"Failed to persist ui_scale: {e}")
         
     def provision_server(self, server: dict, admin_pass: str = "", certbot_email: str = ""): # Made args optional
         """Starts the provisioning process for a server in a new thread."""
@@ -1378,8 +1395,37 @@ class App(ctk.CTk):
         tunnels = [t for t in self.get_tunnels() if t.get('server_id') == server_id]
         log_dialog = ProvisioningLogDialog(self, server_name=server_label, action="Route Sync")
 
+        if not server.get('is_provisioned'):
+            # Route sync writes Nginx config only — no frps, no firewall.
+            # Say so up front so a successful sync isn't mistaken for setup.
+            self.after(0, log_dialog.update_log, [
+                f"⚠️ Server '{server_label}' is not marked provisioned.",
+                "   Route sync only writes Nginx/Certbot config — it does NOT",
+                "   install frps or open port 7000. Tunnels cannot start until",
+                "   'Setup' is run on the Servers tab.",
+                ""])
+
         def run_sync():
             try:
+                # Opt-in Cloudflare DNS sync: with no token configured this
+                # is a no-op and DNS stays manual exactly as before.
+                cf_token = creds.get('cloudflare_api_token')
+                hostnames = [t['hostname'] for t in tunnels if t.get('hostname')]
+                if cf_token and hostnames:
+                    try:
+                        server_ip = socket.gethostbyname(server['ip_address'])
+                    except OSError:
+                        server_ip = ''
+                    if server_ip:
+                        dns_logs = sync_tunnel_dns(cf_token, hostnames, server_ip)
+                        if dns_logs:
+                            self.after(0, log_dialog.update_log,
+                                       ["--- Cloudflare DNS Sync ---"] + dns_logs + [""])
+                    else:
+                        self.after(0, log_dialog.update_log,
+                                   [f"⚠️ Cloudflare DNS sync skipped: could not resolve "
+                                    f"'{server['ip_address']}' to an IP.", ""])
+
                 provisioner = ServerProvisioner(
                     host=server['ip_address'], admin_user=admin_user,
                     admin_password=admin_password,
@@ -1420,6 +1466,9 @@ class App(ctk.CTk):
     def add_object(self, obj_type: str, data: dict) -> str: return self.config_manager.add_object(obj_type, data)
     def delete_object(self, obj_id: str): self.config_manager.delete_object(obj_id)
     def save_automation_credentials(self, private_key_path: str, public_key_path: str, passphrase: str = None): self.config_manager.save_or_update_automation_credentials(private_key_path, public_key_path, passphrase)
+    def set_credential(self, key: str, value: str): self.config_manager.set_credential(key, value)
+    def get_local_setting(self, key: str, default=None): return self.config_manager.get_local_setting(key, default)
+    def set_local_setting(self, key: str, value): self.config_manager.set_local_setting(key, value)
     def get_or_create_frp_token(self) -> str | None: return self.config_manager.get_or_create_frp_token() if self.is_unlocked else None
     def generate_ssh_key_pair(self) -> tuple[str, str, str | None] | None:
         """Generates an encrypted key pair; returns (priv, pub, passphrase)."""
