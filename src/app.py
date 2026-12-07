@@ -5,11 +5,15 @@ import os
 import logging
 import threading
 import sys
+import atexit
+import time
+import zipfile
 import pystray # For tray icon
 import platform
 from PIL import Image
 from tkinter import PhotoImage
 import re # Added for password validation in handle_first_run
+import secrets
 import socket
 
 # --- Controllers ---
@@ -21,8 +25,10 @@ from utils.version import get_version, get_frp_version
 from utils.staging import reset_firewall_rules
 from utils.dns import sync_tunnel_dns
 from controllers.server_provisioner import ServerProvisioner
+from utils.paths import get_app_data_dir
 
 # --- Views ---
+from views.tree_style import ctk_label, status_text_color, tk_color
 from views.dashboard_view import DashboardView
 from views.servers_view import ServersView
 from views.settings_view import SettingsView
@@ -35,7 +41,9 @@ from views.dialogs import ToolTip
 from views.dialogs import (
     BaseDialog, ErrorDialog, RecoveryKeyDialog, 
     ProvisionDialog, InviteDialog, ConfirmationDialog, 
-    LogViewerDialog, ServerDialog, TunnelDialog, ProvisioningLogDialog
+    LogViewerDialog, ServerDialog, TunnelDialog, ProvisioningLogDialog,
+    PasswordChangeDialog, RecoveryDialog, _validate_new_password,
+    AcceptInviteDialog, WorkingDialog
 )
 
 class App(ctk.CTk):
@@ -75,13 +83,11 @@ class App(ctk.CTk):
         # --- Define Sizes ---
         self._initial_size = "400x400" 
         self._main_size = "900x550"
-        self._main_minsize = (700, 500)
+        self._main_minsize = (720, 500)
         
         # --- NEW: Sidebar Sizes ---
         self.sidebar_width_expanded = 160
         self.sidebar_width_collapsed = 60 # Icon-only width
-        # Active nav item is highlighted with the theme's scrollbar slate
-        self.nav_active_color = ("#527078", "#31505A")
 
         # --- Set Initial Geometry & State ---
         self.geometry(self._initial_size)
@@ -93,7 +99,20 @@ class App(ctk.CTk):
 
         # --- Window Behavior Setup ---
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
+        self._backend_stopped = False
+        self._install_shutdown_hooks()
         self.minimized_to_tray = False
+
+        # --- Lock / auto-lock state ---
+        self.is_locked = False
+        self._unlock_failures = 0
+        self._unlock_lockout_until = 0.0
+        self._auto_lock_minutes = 0
+        self._last_activity = time.monotonic()
+        self._auto_lock_job = None
+        self._activity_bound = False
+        self._config_reload_job = None
+        self._config_reload_running = False
 
         # --- Initialize flags and events ---
         self.is_unlocked = False
@@ -188,6 +207,9 @@ class App(ctk.CTk):
                     # Prefer a light-tinted variant for dark mode (dark/ subdir)
                     dark_path = os.path.join(image_dir, "dark", filename)
                     dark_img = Image.open(dark_path) if os.path.exists(dark_path) else img
+                    # CTkImage requires light/dark sources of equal size
+                    if dark_img.size != img.size:
+                        dark_img = dark_img.resize(img.size, Image.LANCZOS)
                     images[name] = ctk.CTkImage(light_image=img, dark_image=dark_img, size=img.size)
                 except Exception as e:
                     logging.warning(f"Failed to load image '{filename}': {e}")
@@ -207,6 +229,8 @@ class App(ctk.CTk):
                 try:
                     light_img = Image.open(light_path)
                     dark_img = Image.open(dark_path)
+                    if dark_img.size != light_img.size:
+                        dark_img = dark_img.resize(light_img.size, Image.LANCZOS)
                     btn_images[name] = ctk.CTkImage(light_image=light_img,
                                                   dark_image=dark_img,
                                                   size=light_img.size)
@@ -214,21 +238,23 @@ class App(ctk.CTk):
                     logging.warning(f"Failed to load button image '{filename}': {e}")
         self.btn_images = btn_images
 
-        # The sidebar sits on a dark slate in both appearance modes, so
-        # its icons always use the light-tinted (dark/) variants
-        sidebar_images = {}
+        # Solid button glyphs: the base PNGs (black, thick strokes) in
+        # both appearance slots. NydusNet draws exactly these on its
+        # colored buttons — dark glyphs read as gray against color,
+        # unlike the light mint/white dark-mode surface variants.
+        self.solid_images = {}
         for name, filename in image_files.items():
             if name.endswith("_dark"):
                 continue
-            dark_path = os.path.join(image_dir, "dark", filename)
-            if os.path.exists(dark_path):
+            path = os.path.join(image_dir, filename)
+            if os.path.exists(path) and name in images:
                 try:
-                    icon = Image.open(dark_path)
-                    sidebar_images[name] = ctk.CTkImage(
-                        light_image=icon, dark_image=icon, size=icon.size)
+                    img = Image.open(path)
+                    self.solid_images[name] = ctk.CTkImage(
+                        light_image=img, dark_image=img, size=img.size)
                 except Exception as e:
-                    logging.warning(f"Failed to load sidebar image '{filename}': {e}")
-        self.sidebar_images = sidebar_images
+                    logging.warning(f"Failed to load solid image '{filename}': {e}")
+
         return images
 
     def _create_sidebar(self, width: int):
@@ -397,6 +423,10 @@ class App(ctk.CTk):
             menu = (
                 pystray.MenuItem('Show NerazimNet', self.show_window, default=True),
                 pystray.Menu.SEPARATOR,
+                pystray.MenuItem('Start All Tunnels', lambda icon, item: self.after(0, self._tray_start_all)),
+                pystray.MenuItem('Stop All Tunnels', lambda icon, item: self.after(0, self._tray_stop_all)),
+                pystray.MenuItem('Lock', lambda icon, item: self.after(0, self.lock)),
+                pystray.Menu.SEPARATOR,
                 pystray.MenuItem('Quit NerazimNet', self.quit_application)
             )
             self.tray_icon = pystray.Icon("nerazimnet", image, "NerazimNet", menu)
@@ -454,17 +484,14 @@ class App(ctk.CTk):
         if force_quit:
             self.is_shutting_down = True
             logging.info("App closing (force_quit=True).")
-            
-            if self.is_unlocked:
-                logging.info("Stopping backend services...")
-                try:
-                    # frpc daemons are owned by the OS service and keep
-                    # running — tunnels survive app exit by design.
-                    self.tunnel_manager.shutdown()
-                    self.syncthing_manager.stop()
-                    logging.info("Backend services stopped.")
-                except Exception as e:
-                    logging.error(f"Error stopping services: {e}", exc_info=True)
+            # Backend cleanup can take seconds — hide the window first so the
+            # app feels gone instead of frozen on screen.
+            try: self.withdraw()
+            except Exception: pass
+
+            # frpc daemons are owned by the OS service and keep running —
+            # tunnels survive app exit by design.
+            self._graceful_shutdown()
             
             if self.tray_icon and self.tray_icon.visible:
                 try: self.tray_icon.stop()
@@ -481,6 +508,245 @@ class App(ctk.CTk):
             # No tray icon (macOS, or tray backend unavailable) — close for real
             self.on_closing(force_quit=True)
             
+
+    def _graceful_shutdown(self):
+        """Synchronous backend cleanup — safe when the Tk loop is gone."""
+        if self._backend_stopped:
+            return
+        self._backend_stopped = True
+        if not self.is_unlocked:
+            return
+        logging.info("Stopping backend services...")
+        try:
+            self.tunnel_manager.shutdown()
+            self.syncthing_manager.stop()
+            logging.info("Backend services stopped.")
+        except Exception as e:
+            logging.error(f"Error stopping services: {e}", exc_info=True)
+
+    def _install_shutdown_hooks(self):
+        """Stop backends on OS shutdown / signals, not just the Quit path.
+
+        Windows: the OS sends WM_QUERYENDSESSION to top-level windows during
+        logoff/shutdown; Tk's default window proc simply lets TerminateProcess
+        happen, so we subclass it to run a synchronous cleanup first.
+        POSIX: a SIGTERM/SIGHUP handler schedules the normal quit path.
+        atexit covers every other interpreter-exit path.
+        """
+        atexit.register(self._graceful_shutdown)
+
+        if sys.platform != 'win32':
+            try:
+                import signal
+                for sig in (signal.SIGTERM, signal.SIGHUP):
+                    signal.signal(sig, self._on_posix_sigterm)
+            except (ValueError, OSError) as e:
+                logging.debug(f"Could not install signal handlers: {e}")
+            return
+
+        # Windows: subclass the top-level window proc.
+        try:
+            import ctypes
+            self._user32 = ctypes.windll.user32
+            self._orig_wndproc = None
+            # Declare 64-bit signatures — without these ctypes truncates
+            # pointers to 32-bit ints and CallWindowProcW crashes.
+            set_proc = getattr(self._user32, 'SetWindowLongPtrW', None) or \
+                self._user32.SetWindowLongW  # 32-bit Windows fallback
+            set_proc.restype = ctypes.c_void_p
+            set_proc.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+            self._user32.CallWindowProcW.restype = ctypes.c_int64
+            self._user32.CallWindowProcW.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint,
+                ctypes.c_uint64, ctypes.c_int64]
+            hwnd = ctypes.c_void_p(int(self.wm_frame(), 16))
+            WNDPROC = ctypes.WINFUNCTYPE(
+                ctypes.c_int64, ctypes.c_void_p, ctypes.c_uint,
+                ctypes.c_uint64, ctypes.c_int64)
+            self._wndproc_ref = WNDPROC(self._shutdown_wndproc)
+            prev = set_proc(hwnd, -4,  # GWLP_WNDPROC
+                            ctypes.cast(self._wndproc_ref, ctypes.c_void_p))
+            if prev:
+                self._orig_wndproc = ctypes.c_void_p(prev)
+                logging.info("Installed Windows shutdown hook (WM_QUERYENDSESSION).")
+            else:
+                logging.warning("SetWindowLongPtrW failed; shutdown hook inactive.")
+        except Exception as e:
+            logging.warning(f"Could not install Windows shutdown hook: {e}")
+
+    def _on_posix_sigterm(self, signum, frame):
+        logging.info(f"Received signal {signum}; shutting down.")
+        try:
+            self.after(0, self.on_closing, True)
+        except Exception:
+            self._graceful_shutdown()
+
+    def _shutdown_wndproc(self, hwnd, msg, wparam, lparam):
+        # Never let an exception escape a ctypes callback — it just spams
+        # "Exception ignored" per message and can crash the mainloop.
+        try:
+            WM_QUERYENDSESSION = 0x0011
+            if msg == WM_QUERYENDSESSION:
+                logging.info("System shutdown detected — stopping backend services.")
+                self._graceful_shutdown()
+                return 1  # TRUE: allow the session to end
+            return self._user32.CallWindowProcW(
+                self._orig_wndproc, hwnd, msg, wparam, lparam)
+        except Exception:
+            return 0
+
+    def _tray_start_all(self):
+        if self.is_unlocked and not self.is_shutting_down:
+            try:
+                self.tunnel_manager.start_all_tunnels()
+            except Exception as e:
+                logging.error(f"Tray start-all failed: {e}")
+
+    def _tray_stop_all(self):
+        if self.is_unlocked and not self.is_shutting_down:
+            try:
+                self.tunnel_manager.stop_all_tunnels()
+            except Exception as e:
+                logging.error(f"Tray stop-all failed: {e}")
+
+    def lock(self):
+        """Screen-lock: tear down the main UI and re-prompt for the password.
+
+        Backends (Syncthing, tunnel daemon) keep running — this gates UI
+        access, it does not re-encrypt or stop services. If the window is
+        hidden in the tray the lock screen appears on the next Show.
+        """
+        if not self.is_unlocked or self.is_locked:
+            return
+        if self.grab_current():
+            logging.info("Lock deferred — a modal dialog is open.")
+            return
+        logging.info("Locking application UI.")
+        self.is_locked = True
+        for attr in ('sidebar_frame', 'content_frame'):
+            frame = getattr(self, attr, None)
+            if frame is not None and frame.winfo_exists():
+                frame.destroy()
+        self.sidebar_frame = None
+        self.content_frame = None
+        self.frames = {}
+        self.grid_columnconfigure(1, weight=0)
+        self._build_initial_ui()
+        self._initial_check()
+
+    def get_setting(self, key, default=None):
+        if not self.is_unlocked:
+            return default
+        return self.config_manager.get_setting(key, default)
+
+    def set_setting(self, key, value):
+        if self.is_unlocked:
+            try:
+                self.config_manager.set_setting(key, value)
+            except Exception as e:
+                logging.error(f"Failed to persist setting {key}: {e}")
+        if key == 'auto_lock_minutes':
+            self._auto_lock_minutes = int(value or 0)
+
+    def _record_activity(self, _event=None):
+        self._last_activity = time.monotonic()
+
+    def _start_auto_lock_timer(self):
+        self._last_activity = time.monotonic()
+        # bind_all(add="+") stacks — bind once or every lock→unlock cycle
+        # would fire _record_activity an extra time per event.
+        if not self._activity_bound:
+            self.bind_all("<KeyPress>", self._record_activity, add="+")
+            self.bind_all("<Button>", self._record_activity, add="+")
+            self._activity_bound = True
+        if self._auto_lock_job is None:
+            self._auto_lock_job = self.after(30_000, self._auto_lock_tick)
+
+    def _auto_lock_tick(self):
+        if self.is_shutting_down:
+            self._auto_lock_job = None
+            return
+        if (self.is_unlocked and not self.is_locked
+                and self._auto_lock_minutes > 0
+                and not self.grab_current()
+                and time.monotonic() - self._last_activity >= self._auto_lock_minutes * 60):
+            self.lock()
+        self._auto_lock_job = self.after(30_000, self._auto_lock_tick)
+
+    def copy_tunnel_address(self, tunnel_id: str):
+        """Copies the tunnel's public address (hostname:remote_port) to the clipboard."""
+        tunnel = self.get_object_by_id(tunnel_id)
+        if not tunnel:
+            return
+        host = tunnel.get('hostname')
+        if not host:
+            server = self.get_object_by_id(tunnel.get('server_id'))
+            host = (server or {}).get('ip_address', '')
+        port = tunnel.get('remote_port')
+        address = f"{host}:{port}" if host and port else host
+        if not address:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(address)
+        self.show_notification("Address copied", address)
+
+    def export_backup(self):
+        """Zips the encrypted state (SyncData + ssh_keys) to a user-chosen
+        location. Whitelist, not blocklist: frp/*.toml holds the FRP token
+        and admin passwords in plaintext, syncthing_config holds the device
+        keypair and API key, and bin/ is ~50MB of staged executables — none
+        belong in an archive claimed to be encrypted."""
+        from tkinter import filedialog
+        dest = filedialog.asksaveasfilename(
+            parent=self, title="Export Backup",
+            defaultextension=".zip", initialfile="nerazimnet-backup.zip",
+            filetypes=[("Zip archive", "*.zip")])
+        if not dest:
+            return
+        src_dir = get_app_data_dir()
+        try:
+            with zipfile.ZipFile(dest, 'w', zipfile.ZIP_DEFLATED) as z:
+                for sub in ('SyncData', 'ssh_keys'):
+                    sub_dir = os.path.join(src_dir, sub)
+                    if not os.path.isdir(sub_dir):
+                        continue
+                    for root, _dirs, files in os.walk(sub_dir):
+                        for name in files:
+                            p = os.path.join(root, name)
+                            z.write(p, os.path.relpath(p, src_dir))
+            self.show_notification("Backup exported", dest)
+        except Exception as e:
+            logging.error(f"Backup export failed: {e}", exc_info=True)
+            self.show_error("Backup Failed", str(e))
+
+    def check_for_updates(self, callback):
+        """Queries GitHub for the latest release; invokes callback(text)
+        on the main thread."""
+        def _ver_tuple(v):
+            try:
+                return tuple(int(x) for x in v.lstrip('v').split('.'))
+            except (ValueError, AttributeError):
+                return ()
+        def worker():
+            try:
+                import requests
+                r = requests.get(
+                    "https://api.github.com/repos/nater0000/NerazimNet/releases/latest",
+                    timeout=10, headers={"Accept": "application/vnd.github+json"})
+                if r.status_code != 200:
+                    result = f"Update check failed (HTTP {r.status_code})"
+                else:
+                    latest = (r.json().get("tag_name") or "").lstrip("v")
+                    if latest and _ver_tuple(latest) > _ver_tuple(self._version):
+                        result = (f"Update available: v{latest} (you have v{self._version})\n"
+                                  "github.com/nater0000/NerazimNet/releases")
+                    else:
+                        result = f"Up to date (v{self._version})"
+            except Exception as e:
+                result = f"Update check failed: {e}"
+            self.after(0, lambda: callback(result))
+        threading.Thread(target=worker, daemon=True).start()
+
     def handle_first_run(self):
         """Handles first run by showing password setup UI directly."""
         logging.info("Handling first run: showing setup UI.")
@@ -490,18 +756,18 @@ class App(ctk.CTk):
         self._initial_frame = ctk.CTkFrame(self, fg_color="transparent"); self._initial_frame.grid(row=0, column=0, sticky="nsew")
         self._initial_frame.grid_rowconfigure(0, weight=1); self._initial_frame.grid_columnconfigure(0, weight=1)
         center_frame = ctk.CTkFrame(self._initial_frame, corner_radius=10); center_frame.grid(row=0, column=0, sticky="", padx=30, pady=30)
-        ctk.CTkLabel(center_frame, text="Welcome to NerazimNet", font=ctk.CTkFont(size=20, weight="bold")).pack(padx=30, pady=(30, 10))
-        ctk.CTkLabel(center_frame, text="Create a New Master Password:").pack(padx=30, pady=(10, 0))
+        ctk_label(center_frame, text="Welcome to NerazimNet", font=ctk.CTkFont(size=20, weight="bold")).pack(padx=30, pady=(30, 10))
+        ctk_label(center_frame, text="Create a New Master Password:").pack(padx=30, pady=(10, 0))
         entry_frame1 = ctk.CTkFrame(center_frame, fg_color="transparent"); entry_frame1.pack(padx=30, pady=5)
         self.setup_entry1 = ctk.CTkEntry(entry_frame1, show="*", width=200); self.setup_entry1.pack(side="left")
         show_icon = self.btn_images.get("eye-show"); use_icons = bool(show_icon)
         toggle_btn1 = ctk.CTkButton(entry_frame1, image=show_icon if use_icons else None, text="👁️" if not use_icons else "", width=28, anchor="center", command=lambda: self._toggle_setup_password_visibility(self.setup_entry1, toggle_btn1)); toggle_btn1.pack(side="left", padx=(5, 0))
-        ctk.CTkLabel(center_frame, text="Confirm Master Password:").pack(padx=30, pady=(10, 0))
+        ctk_label(center_frame, text="Confirm Master Password:").pack(padx=30, pady=(10, 0))
         entry_frame2 = ctk.CTkFrame(center_frame, fg_color="transparent"); entry_frame2.pack(padx=30, pady=5)
         self.setup_entry2 = ctk.CTkEntry(entry_frame2, show="*", width=200); self.setup_entry2.pack(side="left")
         self.setup_entry2.bind("<Return>", self._on_setup_confirm)
         toggle_btn2 = ctk.CTkButton(entry_frame2, image=show_icon if use_icons else None, text="👁️" if not use_icons else "", width=28, anchor="center", command=lambda: self._toggle_setup_password_visibility(self.setup_entry2, toggle_btn2)); toggle_btn2.pack(side="left", padx=(5, 0))
-        ctk.CTkLabel(center_frame, text="Allowed: A-Z a-z 0-9 Space !@#$%^&*()_+-=[]{}|;:,.<>?", font=("", 10), wraplength=250).pack(padx=30, pady=5)
+        ctk_label(center_frame, text="Allowed: A-Z a-z 0-9 Space !@#$%^&*()_+-=[]{}|;:,.<>?", font=ctk.CTkFont(size=10), wraplength=250).pack(padx=30, pady=5)
         ctk.CTkButton(center_frame, text="Create Password", command=self._on_setup_confirm, width=230).pack(padx=30, pady=20)
         self.after(100, lambda: self._safe_focus(self.setup_entry1))
 
@@ -533,15 +799,10 @@ class App(ctk.CTk):
         password = self.setup_entry1.get()
         password2 = self.setup_entry2.get()
         
-        allowed_chars = r"^[A-Za-z0-9 !@#$%^&*()_+\-=\[\]{}|;:,.<>?]*$"
-        if password != password2:
-            self.show_error("Setup Error", "Passwords do not match.")
+        err = _validate_new_password(password, password2)
+        if err:
+            self.show_error("Setup Error", err)
             return
-        if not password:
-            self.show_error("Setup Error", "Password cannot be empty.")
-            return
-        if not re.fullmatch(allowed_chars, password):
-            self.show_error("Setup Error", "Password contains invalid characters..."); return
             
         unlocked, recovery_key = self.config_manager.unlock_with_password(password)
         
@@ -569,8 +830,8 @@ class App(ctk.CTk):
         self._initial_frame.grid_rowconfigure(0, weight=1); self._initial_frame.grid_columnconfigure(0, weight=1)
         center_frame = ctk.CTkFrame(self._initial_frame, corner_radius=10); center_frame.grid(row=0, column=0, sticky="", padx=30, pady=30)
         if not is_first_run:
-            ctk.CTkLabel(center_frame, text="NerazimNet", font=ctk.CTkFont(size=20, weight="bold")).pack(padx=30, pady=(30, 10))
-            ctk.CTkLabel(center_frame, text="Enter Master Password:").pack(padx=30, pady=(10, 0))
+            ctk_label(center_frame, text="NerazimNet", font=ctk.CTkFont(size=20, weight="bold")).pack(padx=30, pady=(30, 10))
+            ctk_label(center_frame, text="Enter Master Password:").pack(padx=30, pady=(10, 0))
             entry_frame = ctk.CTkFrame(center_frame, fg_color="transparent"); entry_frame.pack(padx=30, pady=10)
             self.password_entry = ctk.CTkEntry(entry_frame, show="*", width=200); self.password_entry.pack(side="left")
             def on_unlock_return(event=None):
@@ -583,8 +844,8 @@ class App(ctk.CTk):
             ctk.CTkButton(button_frame, text="Unlock", width=110, command=lambda: self.attempt_unlock(self.password_entry.get() if self.password_entry else "")).pack(side="left", padx=5)
             ctk.CTkButton(button_frame, text="Forgot Password?", fg_color="transparent", width=110, text_color=ctk.ThemeManager.theme["CTkLabel"]["text_color"], command=self.forgot_password).pack(side="left", padx=5)
         else:
-            ctk.CTkLabel(center_frame, text="Welcome to NerazimNet!", font=ctk.CTkFont(size=20, weight="bold")).pack(padx=30, pady=30)
-            ctk.CTkLabel(center_frame, text="Initial setup required.").pack(padx=30, pady=10)
+            ctk_label(center_frame, text="Welcome to NerazimNet!", font=ctk.CTkFont(size=20, weight="bold")).pack(padx=30, pady=30)
+            ctk_label(center_frame, text="Initial setup required.").pack(padx=30, pady=10)
             ctk.CTkButton(center_frame, text="Start Setup", command=self.handle_first_run).pack(padx=30, pady=20)
         logging.debug("Initial UI built.")
 
@@ -629,38 +890,115 @@ class App(ctk.CTk):
     def attempt_unlock(self, password):
         """Attempts to unlock, shows loading screen on success."""
         logging.info("Attempting unlock...")
-        if self.is_unlocked: return
+        if self.is_unlocked and not self.is_locked: return
+        lockout_remaining = self._unlock_lockout_until - time.monotonic()
+        if lockout_remaining > 0:
+            ErrorDialog(self, title="Too Many Attempts",
+                        message=f"Wait {int(lockout_remaining) + 1}s before trying again.")
+            return
         if self._focus_after_id:
             try: self.after_cancel(self._focus_after_id)
             except Exception: pass
             self._focus_after_id = None
         unlocked, message_or_recovery_key = self.config_manager.unlock_with_password(password)
         if unlocked:
+            self._unlock_failures = 0
             self.is_unlocked = True
             try: self.focus_set() 
             except Exception: pass
             if hasattr(self, '_initial_frame') and self._initial_frame and self._initial_frame.winfo_exists(): self._initial_frame.destroy()
             self._initial_frame = None; self.password_entry = None
             logging.debug("Initial UI frame destroyed.")
-            self._show_loading_screen()
-            self._start_backend_services_threaded(callback=lambda rk=message_or_recovery_key: self._on_loading_complete(rk)) 
+            if self.is_locked:
+                # Relock path — backends are already running; rebuild the UI.
+                self.is_locked = False
+                self._build_main_ui()
+                self.show_frame("DashboardView")
+                self._load_auto_lock_setting()
+            else:
+                self._show_loading_screen()
+                self._start_backend_services_threaded(callback=lambda rk=message_or_recovery_key: self._on_loading_complete(rk)) 
         else:
-            ErrorDialog(self, title="Unlock Failed", message=message_or_recovery_key or "Incorrect password.")
+            self._unlock_failures += 1
+            delay = min(2 ** self._unlock_failures, 60)
+            self._unlock_lockout_until = time.monotonic() + delay
+            msg = message_or_recovery_key or "Incorrect password."
+            ErrorDialog(self, title="Unlock Failed",
+                        message=f"{msg}\nTry again in {delay}s.")
             if hasattr(self, 'password_entry') and self.password_entry:
-                self.password_entry.delete(0, 'end')
-                self._focus_after_id = self.after(50, lambda: self._safe_focus(self.password_entry))
+                entry = self.password_entry
+                entry.delete(0, 'end')
+                entry.configure(state="disabled")
+                self.after(delay * 1000, self._reenable_unlock_entry, entry)
                 
+    def _reenable_unlock_entry(self, entry):
+        try:
+            if entry and entry.winfo_exists():
+                entry.configure(state="normal")
+                self._safe_focus(entry)
+        except Exception:
+            pass
+
+    def _load_auto_lock_setting(self):
+        try:
+            self._auto_lock_minutes = int(self.get_setting('auto_lock_minutes', 0) or 0)
+        except (TypeError, ValueError):
+            self._auto_lock_minutes = 0
+        self._start_auto_lock_timer()
+        self._start_config_reload_timer()
+
+    # --- Periodic remote-change reload ---
+    # load_configuration re-decrypts every patch of every object (PBKDF2
+    # per file — seconds of CPU), so it must never run on a save or on the
+    # UI thread. Commits update memory incrementally; this poll merges
+    # edits synced in from other devices, only when the dir signature
+    # actually changed, always in a worker thread.
+    def _start_config_reload_timer(self):
+        if self._config_reload_job is None:
+            self._config_reload_job = self.after(45_000, self._config_reload_tick)
+
+    def _config_reload_tick(self):
+        self._config_reload_job = self.after(45_000, self._config_reload_tick)
+        if (self.is_shutting_down or not self.is_unlocked or self.is_locked
+                or self._config_reload_running):
+            return
+        cm = self.config_manager
+        if cm._sync_signature() == cm._last_sync_sig:
+            return  # nothing changed on disk — skip the expensive replay
+        cm._last_sync_sig = cm._sync_signature()
+        self._config_reload_running = True
+
+        def worker():
+            try:
+                cm.load_configuration()
+            except Exception as e:
+                logging.error(f"Periodic config reload failed: {e}", exc_info=True)
+            finally:
+                self._config_reload_running = False
+                self.after(0, self._on_config_reloaded)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_config_reloaded(self):
+        self.refresh_dashboard()
+        view = self.frames.get("ServersView") if self.frames else None
+        if view and view.winfo_exists() and hasattr(view, 'load_servers'):
+            view.load_servers()
+        self._refresh_devices_view()
+
     def _show_loading_screen(self):
         """Displays a loading screen UI."""
         logging.debug("Showing loading screen...")
         self._loading_frame = ctk.CTkFrame(self, fg_color="transparent"); self._loading_frame.grid(row=0, column=0, sticky="nsew")
         self._loading_frame.grid_rowconfigure(0, weight=1); self._loading_frame.grid_columnconfigure(0, weight=1)
         center_frame = ctk.CTkFrame(self._loading_frame, corner_radius=10); center_frame.grid(row=0, column=0, sticky="")
-        ctk.CTkLabel(center_frame, text="NerazimNet", font=ctk.CTkFont(size=20, weight="bold")).pack(padx=30, pady=(30, 10))
-        ctk.CTkLabel(center_frame, text="Initializing services...").pack(padx=30, pady=10)
+        ctk_label(center_frame, text="NerazimNet", font=ctk.CTkFont(size=20, weight="bold")).pack(padx=30, pady=(30, 10))
+        ctk_label(center_frame, text="Initializing services...").pack(padx=30, pady=10)
         progressbar = ctk.CTkProgressBar(center_frame, mode="indeterminate"); progressbar.pack(padx=30, pady=10, fill="x"); progressbar.start()
-        ctk.CTkLabel(center_frame, text="Please wait...", text_color="gray60").pack(padx=30, pady=(0, 20))
-        self.update(); self.update_idletasks()
+        ctk_label(center_frame, text="Please wait...", text_color=tk_color("fg_dim")).pack(padx=30, pady=(0, 20))
+        # update_idletasks repaints without pumping the event queue —
+        # a full update() here could reenter input callbacks mid-setup.
+        self.update_idletasks()
         
     def _start_backend_services_threaded(self, callback=None):
         """Starts Syncthing and Tunnel Monitor in a separate thread."""
@@ -675,6 +1013,11 @@ class App(ctk.CTk):
                 # Capture exception for the lambda to prevent NameError
                 logging.critical(f"Critical error starting Syncthing: {e}", exc_info=True)
                 self.after(0, lambda err=e: self.show_error(f"Syncthing Startup Failed", f"Could not start Syncthing:\n{err}"))
+
+            try:
+                self.config_manager.ensure_ssh_key_encrypted()
+            except Exception as e:
+                logging.error(f"SSH key encryption check failed: {e}", exc_info=True)
 
             logging.info("Attempting to start Tunnel Manager monitor...")
             try:
@@ -718,9 +1061,44 @@ class App(ctk.CTk):
         self.attributes("-topmost", False)
         logging.debug("Window always-on-top disabled.")
 
+        self._load_auto_lock_setting()
+        try:
+            saved_mode = self.get_setting('appearance_mode', 'system')
+            if saved_mode:
+                self.set_appearance_mode(str(saved_mode))
+        except Exception as e:
+            logging.debug(f"Failed to restore appearance mode: {e}")
+        try:
+            saved_scale = self.get_setting('ui_scale', 100)
+            if saved_scale and int(saved_scale) != 100:
+                self.set_ui_scale(int(saved_scale))
+        except (TypeError, ValueError) as e:
+            logging.debug(f"Failed to restore ui_scale: {e}")
+
         if recovery_key:
              self.after(200, lambda: self.view_recovery_key(recovery_key))
-                 
+
+        # Quiet startup update check — fills the Settings > Updates label
+        # without the user having to click "Check for Updates".
+        self.after(5000, self._startup_update_check)
+
+    def _startup_update_check(self):
+        """One-shot background update check after unlock; results surface
+        in Settings > Updates (and the log) without bothering the user."""
+        def _report(text):
+            try:
+                logging.info(f"Update check: {text.splitlines()[0]}")
+                view = self.frames.get("SettingsView") if self.frames else None
+                label = getattr(view, "update_status_label", None)
+                if label and label.winfo_exists():
+                    label.configure(text=text, text_color=status_text_color(text))
+            except Exception:
+                pass
+        try:
+            self.check_for_updates(_report)
+        except Exception as e:
+            logging.debug(f"Startup update check skipped: {e}")
+
     def _center_window(self):
         """Centers the window on the screen."""
         try:
@@ -732,14 +1110,78 @@ class App(ctk.CTk):
         except Exception as e: logging.warning(f"Error centering window: {e}")
 
     def forgot_password(self):
-        """Handles the 'Forgot Password' button click."""
+        """Recovery flow: recovery key -> unwrap master password -> re-encrypt."""
         logging.info("'Forgot Password' clicked.")
-        self.show_error("Password Recovery", "Password recovery using key not yet implemented.")
-        
+        dialog = RecoveryDialog(self)
+        result = dialog.get_input()
+        if not result:
+            return
+        recovery_key, new_password = result['key'], result['new']
+
+        master_password = self.config_manager.recover_with_recovery_key(recovery_key)
+        if not master_password:
+            self.show_error("Recovery Failed",
+                            "That recovery key didn't match. Check it and try again.")
+            return
+        # Re-encryption rewrites every encrypted file (2 PBKDF2 runs each) —
+        # seconds of work. Run it off the UI thread behind a modal spinner
+        # whose grab also blocks concurrent edits to the config.
+        busy = WorkingDialog(self, title="Recovering Password",
+                             message="Re-encrypting your configuration…")
+
+        def worker():
+            try:
+                ok = self.config_manager.re_encrypt_with_new_password(
+                    master_password, new_password, recovery_key=recovery_key)
+            except Exception as e:
+                logging.error(f"Recovery re-encryption failed: {e}", exc_info=True)
+                ok = False
+            self.after(0, finish, ok)
+
+        def finish(ok):
+            if busy.winfo_exists(): busy.destroy()
+            if not ok:
+                self.show_error("Recovery Failed",
+                                "Password could not be re-encrypted. Check logs.")
+                return
+            logging.info("Password recovered via recovery key; unlocking.")
+            self.attempt_unlock(new_password)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def change_master_password(self):
-        """Shows placeholder as ChangePasswordDialog is missing."""
+        """Change the master password while unlocked."""
         logging.debug("Change master password requested.")
-        self.show_error("Not Implemented", "Changing the master password is not yet implemented in this version.")
+        if not self.is_unlocked:
+            self.show_error("Error", "Must be unlocked to change password.")
+            return
+        dialog = PasswordChangeDialog(self)
+        result = dialog.get_input()
+        if not result:
+            return
+
+        busy = WorkingDialog(self, title="Changing Password",
+                             message="Re-encrypting your configuration…")
+
+        def worker():
+            try:
+                ok = self.config_manager.re_encrypt_with_new_password(
+                    result['old'], result['new'])
+            except Exception as e:
+                logging.error(f"Password re-encryption failed: {e}", exc_info=True)
+                ok = False
+            self.after(0, finish, ok)
+
+        def finish(ok):
+            if busy.winfo_exists(): busy.destroy()
+            if ok:
+                self.show_error("Password Changed",
+                                "Master password updated. Your recovery key is unchanged.")
+            else:
+                self.show_error("Change Failed",
+                                "Re-encryption failed — is the current password correct?")
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def view_recovery_key(self, key=None):
         """Shows the recovery key (if provided) or retrieves and shows it."""
@@ -775,22 +1217,6 @@ class App(ctk.CTk):
                  except Exception as e: logging.error(f"Error calling on_enter for {page_name}: {e}", exc_info=True)
             frame_to_show.grid(row=0, column=0, padx=0, pady=0, sticky="nsew") # Make visible
             frame_to_show.tkraise() # Bring to front
-            self._highlight_nav_button(page_name)
-
-    def _highlight_nav_button(self, page_name: str):
-        """Marks the nav button for the visible view with the slate accent."""
-        label_color = ctk.ThemeManager.theme["CTkLabel"]["text_color"]
-        for btn in getattr(self, 'nav_buttons', []):
-            active = getattr(btn, 'view_name', None) == page_name
-            image = (self.sidebar_images if active else self.images).get(
-                getattr(btn, 'image_key', ''))
-            kwargs = {
-                'fg_color': self.nav_active_color if active else "transparent",
-                'text_color': ("#EAF5F0", "#EAF5F0") if active else label_color,
-            }
-            if image is not None:
-                kwargs['image'] = image
-            btn.configure(**kwargs)
 
     def refresh_dashboard(self):
         """Refreshes the dashboard view if it exists."""
@@ -809,10 +1235,80 @@ class App(ctk.CTk):
         if self.winfo_exists():
              self.after(0, lambda: ErrorDialog(self, title=title, message=message))
         
+    def notify_config_divergence(self, names):
+        """Called by ConfigManager when synced patch history diverges.
+
+        Concurrent offline edits on two devices produce patches that can't
+        apply to each other's base; ConfigManager truncates at the fork
+        (deterministically, so all devices reconverge). This warns the user
+        that some remote edits were dropped.
+        """
+        listing = ", ".join(names[:5]) + ("..." if len(names) > 5 else "")
+        self.show_error(
+            "Sync Conflict",
+            f"Concurrent edits from another device could not be merged "
+            f"for: {listing}.\n\nThe last consistent version was kept; "
+            f"re-apply the conflicting changes manually if needed.")
+
     def set_appearance_mode(self, mode: str):
-        """Sets the app's appearance mode (Light/Dark/System)."""
+        """Sets the app's appearance mode (Light/Dark/System) and repaints ttk."""
         logging.info(f"Setting appearance mode to: {mode}")
         ctk.set_appearance_mode(mode.lower())
+        try:
+            from views import tree_style
+            tree_style.refresh_theme()
+        except Exception as e:
+            logging.debug(f"ttk theme refresh failed: {e}")
+        for frame in getattr(self, 'frames', {}).values():
+            cb = getattr(frame, 'on_theme_changed', None)
+            if cb:
+                try:
+                    cb()
+                except Exception as e:
+                    logging.debug(f"on_theme_changed failed: {e}")
+        if self.is_unlocked:
+            try:
+                self.config_manager.set_setting('appearance_mode', str(mode).lower())
+            except Exception as e:
+                logging.debug(f"Failed to persist appearance mode: {e}")
+
+    def set_ui_scale(self, percent):
+        """Scales all text/widgets — Tk 'scaling' for ttk/fonts and CTk's
+        widget scaling for its own widgets. percent: 100-200."""
+        try:
+            factor = max(0.75, min(3.0, float(percent) / 100.0))
+        except (TypeError, ValueError):
+            factor = 1.0
+        logging.info(f"Setting UI scale to {factor:.2f}x")
+        try:
+            ctk.set_widget_scaling(factor)
+        except Exception as e:
+            logging.debug(f"ctk widget scaling failed: {e}")
+        try:
+            if not hasattr(self, '_base_tk_scaling'):
+                self._base_tk_scaling = float(self.tk.call('tk', 'scaling'))
+            self.tk.call('tk', 'scaling', self._base_tk_scaling * factor)
+        except Exception as e:
+            logging.debug(f"tk scaling failed: {e}")
+        try:
+            from views import tree_style
+            tree_style.set_scale(factor)
+        except Exception as e:
+            logging.debug(f"ttk scale apply failed: {e}")
+        # Re-create per-item tag fonts (they cache metrics) so scaled text
+        # reaches rows that set fonts via tag_configure.
+        for frame in getattr(self, 'frames', {}).values():
+            cb = getattr(frame, 'on_theme_changed', None)
+            if cb:
+                try:
+                    cb()
+                except Exception as e:
+                    logging.debug(f"scale tag refresh failed: {e}")
+        if self.is_unlocked:
+            try:
+                self.config_manager.set_setting('ui_scale', int(percent))
+            except Exception as e:
+                logging.debug(f"Failed to persist ui_scale: {e}")
         
     def provision_server(self, server: dict, admin_pass: str = "", certbot_email: str = ""): # Made args optional
         """Starts the provisioning process for a server in a new thread."""
@@ -823,7 +1319,7 @@ class App(ctk.CTk):
             logging.info("No automation key found; generating a new SSH key pair.")
             gen_result = self.generate_ssh_key_pair()
             if gen_result:
-                self.save_automation_credentials(gen_result[0], gen_result[1])
+                self.save_automation_credentials(gen_result[0], gen_result[1], gen_result[2])
                 pub_key = self.get_automation_public_key()
         if not pub_key: self.show_error("Provisioning Failed", "Could not read public SSH key. Configure or generate keys in Settings."); return
         frp_token = self.get_or_create_frp_token()
@@ -919,6 +1415,7 @@ class App(ctk.CTk):
                     host=server['ip_address'], admin_user=admin_user,
                     admin_password=admin_password,
                     admin_key_path=key_path if key_ok else None,
+                    admin_key_passphrase=creds.get('ssh_private_key_passphrase'),
                     frp_version=get_frp_version(), certbot_email=certbot_email
                 )
                 success, logs = provisioner.sync_server_routes(tunnels)
@@ -953,16 +1450,18 @@ class App(ctk.CTk):
     def save_object(self, obj_id: str, data: dict): self.config_manager.update_object(obj_id, data)
     def add_object(self, obj_type: str, data: dict) -> str: return self.config_manager.add_object(obj_type, data)
     def delete_object(self, obj_id: str): self.config_manager.delete_object(obj_id)
-    def save_automation_credentials(self, private_key_path: str, public_key_path: str): self.config_manager.save_or_update_automation_credentials(private_key_path, public_key_path)
+    def save_automation_credentials(self, private_key_path: str, public_key_path: str, passphrase: str = None): self.config_manager.save_or_update_automation_credentials(private_key_path, public_key_path, passphrase)
     def set_credential(self, key: str, value: str): self.config_manager.set_credential(key, value)
     def get_or_create_frp_token(self) -> str | None: return self.config_manager.get_or_create_frp_token() if self.is_unlocked else None
-    def generate_ssh_key_pair(self) -> tuple[str, str] | None:
-        try: return self.crypto_manager.generate_ssh_key_pair()
+    def generate_ssh_key_pair(self) -> tuple[str, str, str | None] | None:
+        """Generates an encrypted key pair; returns (priv, pub, passphrase)."""
+        try:
+            return self.crypto_manager.generate_ssh_key_pair(
+                passphrase=secrets.token_urlsafe(18))
         except Exception as e:
             logging.error(f"SSH key generation failed: {e}", exc_info=True); return None
     def get_my_device_id(self) -> str | None: return self.syncthing_manager.my_device_id
     def get_my_device_name(self) -> str: return os.getenv('COMPUTERNAME') or platform.node() or 'My Device'
-    def get_syncthing_devices(self) -> list: return self.syncthing_manager.get_devices()
     def generate_syncthing_invite(self) -> str | None: return self.syncthing_manager.generate_invite()
     def accept_syncthing_invite(self, invite_string: str) -> bool: return self.syncthing_manager.accept_invite(invite_string)
     def remove_syncthing_device(self, device_id: str): self.syncthing_manager.remove_device(device_id)
@@ -1000,10 +1499,6 @@ class App(ctk.CTk):
                 client_map[display_name] = cid; client_names.append(display_name)
         client_names = sorted(client_names, key=lambda x: (x != my_name, x))
         return client_map, client_names
-    def get_debug_info(self) -> dict:
-        info = { "app": {"is_unlocked": self.is_unlocked, "is_shutting_down": self.is_shutting_down, "syncthing_id_ready": self.syncthing_id_ready.is_set()}, "syncthing": {"is_running": self.syncthing_manager.is_running, "my_device_id": self.syncthing_manager.my_device_id, "api_client": bool(self.syncthing_manager.api_client), "exe_path": self.syncthing_manager.syncthing_exe_path, "sync_folder_path": self.syncthing_manager.sync_folder_path}, "tunnels": {"frp_daemons": {sid: {'admin_port': d.get('admin_port'), 'api_up': d.get('api_up')} for sid, d in self.tunnel_manager.frp_daemons.items()}, "desired_tunnels": list(self.tunnel_manager.desired_tunnels), "error_messages": self.tunnel_manager.tunnel_error_messages, "log_keys": list(self.tunnel_manager.tunnel_logs.keys())}, "config": {"sync_path": self.config_manager.sync_path, "credentials_loaded": bool(self.config_manager._credentials), "object_count": len(self.config_manager._in_memory_state), "index_count": len(self.config_manager._file_index)} }
-        return info
-        
     def get_all_objects_for_debug(self):
         if not self.is_unlocked: return {}
         return self.config_manager.get_all_objects_for_debug()
@@ -1028,20 +1523,31 @@ class App(ctk.CTk):
         if not self.is_unlocked: return
         client_name = self.get_client_name(client_id)
         dialog = ConfirmationDialog(self, title="Remove Device?", message=f"Remove device '{client_name}'?")
-        if dialog.get_input():
+        if not dialog.get_input():
+            logging.info(f"Remove device {client_id} cancelled.")
+            return
+
+        # The Syncthing API call blocks — run it in a worker, finish on main.
+        def worker():
             try:
                 self.remove_syncthing_device(client_id)
-                client_to_delete = None
-                for obj_id, obj_data in self.config_manager.get_all_objects_for_debug().items():
-                    if obj_data.get('type') == 'client' and obj_data.get('syncthing_id') == client_id:
-                        client_to_delete = obj_id; break
-                if client_to_delete: self.delete_object(client_to_delete)
-                if "SettingsView" in self.frames and self.frames["SettingsView"].winfo_exists():
-                    self.after(50, self.frames["SettingsView"]._load_devices_data) 
             except Exception as e:
                 logging.error(f"Failed to remove device {client_id}: {e}", exc_info=True)
-                self.show_error("Remove Failed", f"Could not remove device:\n{e}")
-        else: logging.info(f"Remove device {client_id} cancelled.")
+                self.after(0, self.show_error, "Remove Failed",
+                           f"Could not remove device:\n{e}")
+                return
+            self.after(0, self._finish_remove_client, client_id)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_remove_client(self, client_id: str):
+        """Main-thread cleanup once the Syncthing device removal completes."""
+        client_to_delete = None
+        for obj_id, obj_data in self.config_manager.get_all_objects_for_debug().items():
+            if obj_data.get('type') == 'client' and obj_data.get('syncthing_id') == client_id:
+                client_to_delete = obj_id; break
+        if client_to_delete: self.delete_object(client_to_delete)
+        self._refresh_devices_view()
 
     # --- Added missing tunnel/server actions ---
     def start_all_tunnels(self):
@@ -1090,6 +1596,7 @@ class App(ctk.CTk):
                 statuses = self.get_tunnel_statuses()
                 if statuses.get(tunnel_id, {}).get('status') == 'running': self.stop_tunnel(tunnel_id)
                 server_id = tunnel.get('server_id') if tunnel else None
+                self.tunnel_manager.drop_tunnel_state(tunnel_id)
                 self.delete_object(tunnel_id); self.refresh_dashboard()
                 if server_id: self.sync_server_routes(server_id) # Cleans up the stale Nginx route
             except Exception as e: self.show_error("Delete Failed", f"Could not delete tunnel:\n{e}")
@@ -1180,4 +1687,38 @@ class App(ctk.CTk):
             self.show_error("Error Generating Invite",
                             "Could not generate Syncthing invite.\n"
                             "Please ensure Syncthing is running and initialized (check Debug view).")
+
+    def accept_device_invite(self):
+        """Prompt for an invite string from another device and join its share."""
+        logging.info("Accept device invite requested.")
+        if not self.is_unlocked: return
+
+        invite = AcceptInviteDialog(self, controller=self).get_input()
+        if not invite:
+            logging.info("Accept invite cancelled.")
+            return
+
+        # API calls block for seconds — keep them off the main thread.
+        def worker():
+            try:
+                ok = self.accept_syncthing_invite(invite)
+            except Exception as e:
+                logging.error(f"Accept invite failed: {e}", exc_info=True)
+                self.after(0, self.show_error, "Invite Failed",
+                           f"Could not accept the invite:\n{e}")
+                return
+            if ok:
+                logging.info("Invite accepted — device added to the share.")
+                self.after(0, self._refresh_devices_view)
+            else:
+                self.after(0, self.show_error, "Invite Failed",
+                           "Could not accept the invite. Check that the "
+                           "string is complete and that Syncthing is running.")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_devices_view(self):
+        view = self.frames.get("SettingsView") if self.frames else None
+        if view and view.winfo_exists():
+            view._load_devices_data()
             

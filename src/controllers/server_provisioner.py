@@ -1,12 +1,14 @@
+import hashlib
 import ipaddress
 import logging
 import os
 import re
+import secrets
 import socket
 import time
 import sys
 from fabric import Connection, Config
-from invoke.exceptions import UnexpectedExit, CommandTimedOut
+from invoke.exceptions import UnexpectedExit
 from io import BytesIO
 from jinja2 import Environment, FileSystemLoader
 
@@ -24,9 +26,59 @@ class ServerProvisioner:
 
     FRP_BIND_PORT = 7000
     MANIFEST_PATH = "/etc/nginx/nerazimnet-managed.list"
+    # Root-owned certbot wrapper — route-sync sudo must never get raw
+    # `certbot *` because --pre-hook/--post-hook/--deploy-hook run as root.
+    CERTBOT_WRAPPER_PATH = "/usr/local/bin/nerazimnet-certbot"
+    MAX_STREAM_PORTS = 512  # cap on expanded port ranges (one server block each)
+
+    # Fields interpolated into remote shell/sudoers must be charset-restricted:
+    # these values can arrive via synced config, not just direct user input.
+    _USERNAME_RE = re.compile(r'[a-z_][a-z0-9_-]{0,31}\$?')
+    _HOSTNAME_RE = re.compile(
+        r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+        r'(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*')
+    _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+    _RATE_LIMIT_RE = re.compile(r'\d+r/[sm]')
+
+    @staticmethod
+    def _rate_zone_name(hostname: str) -> str:
+        """Unique nginx limit_req_zone name for a hostname — zone names can't
+        contain dots, and a hash suffix prevents sanitization collisions."""
+        safe = re.sub(r'[^A-Za-z0-9]', '_', hostname)
+        suffix = hashlib.sha256(hostname.encode()).hexdigest()[:6]
+        return f"nrz_{safe}_{suffix}"
+
+    @staticmethod
+    def _parse_allowed_ips(raw: str) -> tuple[list[str], list[str]]:
+        """Splits a comma-separated allow list into (valid CIDRs, rejected)."""
+        valid, rejected = [], []
+        for tok in (raw or '').split(','):
+            tok = tok.strip()
+            if not tok:
+                continue
+            try:
+                ipaddress.ip_network(tok, strict=False)
+                valid.append(tok)
+            except ValueError:
+                rejected.append(tok)
+        return valid, rejected
+
+    @staticmethod
+    def _parse_rate_limit(raw: str) -> str:
+        """Normalizes a rate limit to nginx syntax ('10r/s', '100r/m'); a
+        bare integer means requests per second. Empty = unlimited."""
+        raw = (raw or '').strip().lower()
+        if not raw:
+            return ''
+        if raw.isdigit():
+            return f"{raw}r/s" if int(raw) > 0 else None
+        # '0r/s' would make nginx -t fail — require a positive rate.
+        if ServerProvisioner._RATE_LIMIT_RE.fullmatch(raw) and int(raw[:-3]) > 0:
+            return raw
+        return None
 
     def __init__(self, host, admin_user, admin_password="", admin_key_path=None,
-                 automation_public_key=None, frp_token=None,
+                 admin_key_passphrase=None, automation_public_key=None, frp_token=None,
                  frp_version="v0.71.0", certbot_email=""):
         """
         Initializes the provisioner.
@@ -37,6 +89,8 @@ class ServerProvisioner:
             admin_password (str): Optional admin password (one-off auth + sudo).
             admin_key_path (str): Optional path to the automation private key
                 used for passwordless admin SSH (preferred for route syncs).
+            admin_key_passphrase (str): Optional passphrase when the private
+                key file is encrypted (it is for app-generated keys).
             automation_public_key (str): Public key content to install for the
                 admin user during provisioning.
             frp_token (str): Shared auth token written to frps.toml.
@@ -47,6 +101,7 @@ class ServerProvisioner:
         self.admin_user = admin_user
         self.admin_password = admin_password
         self.admin_key_path = admin_key_path
+        self.admin_key_passphrase = admin_key_passphrase
         self.automation_public_key = automation_public_key
         self.frp_token = frp_token
         self.frp_version = frp_version
@@ -92,6 +147,8 @@ class ServerProvisioner:
         config = None
         if self.admin_key_path:
             connect_kwargs["key_filename"] = self.admin_key_path
+            if self.admin_key_passphrase:
+                connect_kwargs["passphrase"] = self.admin_key_passphrase
             # Key-authed sessions rely on the NOPASSWD sudoers rules for route sync,
             # but fall back to the admin password if one was supplied this session.
             if self.admin_password:
@@ -99,12 +156,39 @@ class ServerProvisioner:
         elif self.admin_password:
             connect_kwargs["password"] = self.admin_password
             config = Config(overrides={'sudo': {'password': self.admin_password}})
-        return Connection(host=self.host, user=self.admin_user,
+        conn = Connection(host=self.host, user=self.admin_user,
                           connect_kwargs=connect_kwargs, config=config)
+        # Fabric's default SSHClient uses AutoAddPolicy but never loads or
+        # saves known_hosts — every connection would blindly trust any host
+        # key, so a MITM could intercept provisioning (sudo password, SSH
+        # keys) undetected. Load the user's known_hosts and let AutoAdd
+        # persist first-seen keys (TOFU, like ssh's accept-new): a changed
+        # key then raises BadHostKeyException instead of silently passing.
+        try:
+            client = conn.client
+            client.load_system_host_keys()
+            client._host_keys_filename = os.path.expanduser(
+                os.path.join('~', '.ssh', 'known_hosts'))
+        except Exception as e:
+            self._log(f"⚠️ SSH known_hosts setup failed ({e}); "
+                      "host key verification is OFF for this session.")
+        return conn
+
+    def _validate_principal(self) -> bool:
+        """admin_user is embedded into remote shells and the sudoers file —
+        restrict it to a plausible Linux username before use."""
+        if not self._USERNAME_RE.fullmatch(self.admin_user or ''):
+            self._log(f"❌ Invalid admin user '{self.admin_user}' "
+                      "(must be a Linux username: [a-z_][a-z0-9_-]*).")
+            return False
+        return True
 
     def _upload_config(self, c: Connection, content: str, remote_path: str, mode: str = "644") -> None:
         """Uploads file content to a root-owned path via a /tmp staging file."""
-        stage_path = f"/tmp/nerazimnet-{os.path.basename(remote_path)}"
+        # Random suffix: a predictable name lets another local user pre-create
+        # the staging file and race our put->sudo cp window.
+        stage_path = (f"/tmp/nerazimnet-{os.path.basename(remote_path)}"
+                      f".{secrets.token_hex(4)}")
         with BytesIO(content.encode('utf-8')) as file_obj:
             c.put(file_obj, remote=stage_path)
         c.sudo(f'cp {stage_path} {remote_path}', hide=True)
@@ -121,6 +205,8 @@ class ServerProvisioner:
         Connects as the admin user (password auth on first run).
         """
         self._log(f"Starting full VPS provisioning for {self.host} as '{self.admin_user}'...")
+        if not self._validate_principal():
+            return False, self.log_output
         if not self.frp_token:
             self._log("❌ No FRP auth token available. Configure credentials in Settings first.")
             return False, self.log_output
@@ -132,10 +218,12 @@ class ServerProvisioner:
                 if not self._install_packages(c): return False, self.log_output
                 if not self._deploy_admin_key(c): return False, self.log_output
                 if not self._grant_sudo_permissions(c): return False, self.log_output
+                if not self._deploy_certbot_wrapper(c): return False, self.log_output
                 if not self._create_webroot(c): return False, self.log_output
                 if not self._install_frps(c): return False, self.log_output
                 if not self._write_frps_config(c): return False, self.log_output
                 if not self._create_frps_service(c): return False, self.log_output
+                if not self._tune_udp_buffers(c): return False, self.log_output
                 if not self._configure_firewall(c): return False, self.log_output
                 if not self._ensure_nginx_running(c): return False, self.log_output
                 if not self._ensure_nginx_stream_support(c): return False, self.log_output
@@ -179,6 +267,11 @@ class ServerProvisioner:
 
         self._log(f"Installing automation key for admin user '{self.admin_user}'...")
         key_line = self.automation_public_key.strip()
+        # The key is written inside single quotes in remote shell commands —
+        # reject anything that could break out of them.
+        if "'" in key_line or '\n' in key_line or '\r' in key_line:
+            self._log("❌ Automation public key contains invalid characters.")
+            return False
         try:
             home_dir = c.run('echo "$HOME"', hide=True).stdout.strip()
             ssh_dir = f"{home_dir}/.ssh"
@@ -204,7 +297,10 @@ class ServerProvisioner:
     def _grant_sudo_permissions(self, c: Connection) -> bool:
         """
         Grants the admin user NOPASSWD sudo for the specific commands needed by
-        route synchronization (Nginx config writes, Certbot, UFW, reloads).
+        route synchronization (Nginx config writes, Certbot via wrapper, UFW,
+        reloads). The automation key is intentionally NOT root-equivalent:
+        no certbot hooks, no kill, and file writes are confined to the
+        Nginx route files NerazimNet actually manages.
         """
         self._log(f"Granting route-sync sudo permissions to '{self.admin_user}'...")
         sudoers_file_path = "/etc/sudoers.d/nerazimnet-routes"
@@ -213,20 +309,21 @@ class ServerProvisioner:
             "/usr/sbin/nginx -s reload",
             "/usr/bin/systemctl reload nginx",
             "/bin/systemctl reload nginx",
-            "/usr/bin/certbot *",
-            "/usr/sbin/ufw allow *",
+            f"{self.CERTBOT_WRAPPER_PATH} *",
+            "/usr/sbin/ufw allow */tcp",
+            "/usr/sbin/ufw allow */udp",
             "/usr/bin/cp /tmp/nerazimnet-* /etc/nginx/sites-available/*",
             "/usr/bin/cp /tmp/nerazimnet-* /etc/nginx/streams-available/*",
-            "/usr/bin/cp /tmp/nerazimnet-* /etc/nginx/*",
+            "/usr/bin/cp /tmp/nerazimnet-* /etc/nginx/nerazimnet-managed.list",
             "/usr/bin/ln -sfn /etc/nginx/sites-available/* /etc/nginx/sites-enabled/",
             "/usr/bin/ln -sfn /etc/nginx/streams-available/* /etc/nginx/streams-enabled/",
             "/usr/bin/rm -f /etc/nginx/sites-available/*",
             "/usr/bin/rm -f /etc/nginx/sites-enabled/*",
             "/usr/bin/rm -f /etc/nginx/streams-available/*",
             "/usr/bin/rm -f /etc/nginx/streams-enabled/*",
-            "/usr/bin/chmod 644 /etc/nginx/*",
-            "/usr/bin/lsof -iTCP:*", # Port conflict checks (check_port_status)
-            "/usr/bin/kill -9 *",    # Port conflict remediation (kill_process_on_port)
+            "/usr/bin/chmod 644 /etc/nginx/sites-available/*",
+            "/usr/bin/chmod 644 /etc/nginx/streams-available/*",
+            "/usr/bin/chmod 644 /etc/nginx/nerazimnet-managed.list",
             "/usr/bin/mkdir -p /etc/nginx/streams-available /etc/nginx/streams-enabled",
             "/bin/mkdir -p /etc/nginx/streams-available /etc/nginx/streams-enabled",
             "/usr/bin/rm -f /etc/nginx/htpasswd-*",  # Stale basic-auth files
@@ -247,6 +344,31 @@ class ServerProvisioner:
             return True
         except Exception as e:
             self._log(f"❌ Failed to grant sudo permissions: {e}")
+            return False
+
+    def _deploy_certbot_wrapper(self, c: Connection) -> bool:
+        """
+        Installs the root-owned certbot wrapper (idempotent on content hash).
+        Called during provisioning (password sudo) and best-effort during
+        route sync — a NOPASSWD-only session cannot write /usr/local/bin,
+        which is intentional: the automation key then can't replace a
+        root-executed script.
+        """
+        try:
+            content = self.jinja_env.get_template('nerazimnet-certbot.sh.j2').render()
+            marker = hashlib.sha256(content.encode('utf-8')).hexdigest()[:16]
+            check = c.run(f"grep -qF '{marker}' {self.CERTBOT_WRAPPER_PATH} 2>/dev/null",
+                          warn=True, hide=True)
+            if check.ok:
+                return True
+            self._log("Installing certbot wrapper (nerazimnet-certbot)...")
+            content += f"\n# sha256:{marker}\n"
+            self._upload_config(c, content, self.CERTBOT_WRAPPER_PATH, mode="755")
+            self._log("Certbot wrapper installed.")
+            return True
+        except Exception as e:
+            self._log(f"⚠️ Could not install certbot wrapper: {e} "
+                      "(route sync will fall back to direct certbot)")
             return False
 
     def _create_webroot(self, c: Connection) -> bool:
@@ -342,6 +464,31 @@ class ServerProvisioner:
         except Exception as e:
             self._log(f"❌ Failed to create frps service: {e}")
             return False
+
+    def _tune_udp_buffers(self, c: Connection) -> bool:
+        """Raises kernel UDP buffer limits for the QUIC transport — frp's
+        QUIC path (like quic-go) is throughput-limited by the default
+        net.core.rmem_max/wmem_max."""
+        self._log("Tuning kernel UDP buffers for QUIC transport...")
+        content = ("# NerazimNet: QUIC transports need larger UDP buffers than\n"
+                   "# the kernel defaults to reach line rate.\n"
+                   "net.core.rmem_max=7500000\n"
+                   "net.core.wmem_max=7500000\n")
+        try:
+            self._upload_config(c, content, '/etc/sysctl.d/90-nerazimnet-quic.conf')
+            # Non-fatal: containers (OpenVZ/LXC) often can't set net.core.* —
+            # QUIC still works, just slower.
+            result = c.sudo('sysctl -p /etc/sysctl.d/90-nerazimnet-quic.conf',
+                            warn=True, hide=True)
+            if result.ok:
+                self._log("UDP buffer limits applied (7.5MB rmem/wmem).")
+            else:
+                self._log("⚠️ Could not apply UDP buffer limits (read-only "
+                          "/proc/sys — likely a container). QUIC will still work.")
+            return True
+        except Exception as e:
+            self._log(f"⚠️ UDP buffer tuning skipped: {e}")
+            return True
 
     def _configure_firewall(self, c: Connection) -> bool:
         """Configures UFW for admin SSH, Nginx, and FRP (TCP fallback + QUIC/UDP)."""
@@ -497,17 +644,28 @@ class ServerProvisioner:
             tunnels: All tunnel config dicts whose server_id matches this server.
         """
         self._log(f"Synchronizing Nginx routes on {self.host} ({len(tunnels)} tunnel(s))...")
+        if not self._validate_principal():
+            return False, self.log_output
         try:
             with self._connect() as c:
                 self._log("Admin connection established for route sync.")
+
+                # Best effort: NOPASSWD-only sessions can't write /usr/local/bin
+                # (by design); _ensure_certificate falls back to direct certbot.
+                self._deploy_certbot_wrapper(c)
 
                 server_ip = self._resolve_server_ip(c)
                 if not server_ip:
                     self._log("⚠️ Could not resolve public server IP; extra-port listeners will bind all interfaces.")
 
+                # Emit [::] listeners only when the kernel supports them —
+                # listen [::] fails outright when IPv6 is disabled.
+                ipv6 = c.run('test -f /proc/net/if_inet6', warn=True, hide=True).ok
+                self._log(f"IPv6 listeners: {'enabled' if ipv6 else 'skipped (kernel IPv6 disabled)'}")
+
                 managed_names = set()
                 for tunnel in tunnels:
-                    if not self._sync_single_route(c, tunnel, server_ip):
+                    if not self._sync_single_route(c, tunnel, server_ip, ipv6=ipv6):
                         return False, self.log_output
                     managed_names.add(self._conf_name(tunnel['hostname']))
 
@@ -611,26 +769,6 @@ class ServerProvisioner:
                     return cert_name
         return None
 
-    def _parse_allowed_ips(self, raw: str) -> list[str] | None:
-        """Validates a comma-separated IP/CIDR allowlist via the ipaddress
-        module. Returns normalized entries, or None when unconfigured."""
-        ips = []
-        for part in (raw or '').split(','):
-            part = part.strip()
-            if not part:
-                continue
-            try:
-                net = ipaddress.ip_network(part, strict=False)
-            except ValueError:
-                self._log(f"⚠️ Skipping invalid allowed-IP entry '{part}'.")
-                continue
-            entry = str(net)
-            # Prefer the bare address over an explicit /32 or /128
-            if '/' not in part:
-                entry = str(net.network_address)
-            ips.append(entry)
-        return ips or None
-
     def _sync_access_files(self, c: Connection, tunnel: dict, conf_name: str) -> str | None:
         """Uploads an htpasswd file when basic auth is configured.
         Returns the remote auth_file path for the template, or None."""
@@ -653,17 +791,29 @@ class ServerProvisioner:
             self._log(f"❌ Failed to write htpasswd file: {e}")
             return None
 
+    def _certbot_has_cert(self, c: Connection, hostname: str) -> bool:
+        """True if certbot already holds a cert for the hostname. Prefers the
+        root-owned wrapper; falls back to direct certbot on servers provisioned
+        before the wrapper existed."""
+        cert_dir = f"/etc/letsencrypt/live/{hostname}"
+        result = c.sudo(f'{self.CERTBOT_WRAPPER_PATH} has-cert {hostname}',
+                        warn=True, hide=True)
+        if result.ok:
+            return True
+        result = c.sudo(
+            f'certbot certificates 2>/dev/null | grep -qF "{cert_dir}/fullchain.pem"',
+            warn=True, hide=True)
+        return result.ok
+
     def _ensure_certificate(self, c: Connection, hostname: str) -> bool:
         """Obtains a Let's Encrypt certificate via certbot --nginx if missing."""
-        cert_dir = f"/etc/letsencrypt/live/{hostname}"
-        check = c.sudo(f'certbot certificates 2>/dev/null | grep -q "{cert_dir}/fullchain.pem"',
-                       warn=True, hide=True)
-        if check.ok:
+        if self._certbot_has_cert(c, hostname):
             self._log(f"Certificate for {hostname} already exists.")
             return True
 
-        if not self.certbot_email:
-            self._log(f"❌ Cannot obtain certificate for {hostname}: no certbot email configured.")
+        if not self._EMAIL_RE.fullmatch(self.certbot_email or ''):
+            self._log(f"❌ Cannot obtain certificate for {hostname}: "
+                      f"invalid certbot email '{self.certbot_email}'.")
             return False
 
         self._log(f"No certificate for {hostname}. Bootstrapping HTTP block for validation...")
@@ -683,18 +833,24 @@ class ServerProvisioner:
 
             self._log(f"Running certbot --nginx for {hostname}...")
             certbot_result = c.sudo(
-                f'certbot --nginx -d {hostname} --non-interactive --agree-tos '
-                f'-m {self.certbot_email} --keep-until-expiring',
+                f'{self.CERTBOT_WRAPPER_PATH} obtain {hostname} {self.certbot_email}',
                 warn=True, hide=True
             )
+            if not certbot_result.ok:
+                # Legacy/-configured server without the wrapper — fall back
+                # to direct certbot (inputs are regex-validated above).
+                self._log("⚠️ Certbot wrapper unavailable; trying direct certbot call...")
+                certbot_result = c.sudo(
+                    f'certbot --nginx -d {hostname} --non-interactive --agree-tos '
+                    f'-m {self.certbot_email} --keep-until-expiring',
+                    warn=True, hide=True
+                )
             if not certbot_result.ok:
                 self._log(f"❌ Certbot failed for {hostname}: {certbot_result.stderr.strip()}")
                 return False
 
-            verify = c.sudo(f'certbot certificates 2>/dev/null | grep -q "{cert_dir}/fullchain.pem"',
-                            warn=True, hide=True)
-            if not verify.ok:
-                self._log(f"❌ Certbot reported success but {cert_dir} was not found.")
+            if not self._certbot_has_cert(c, hostname):
+                self._log(f"❌ Certbot reported success but no certificate found for {hostname}.")
                 return False
 
             self._log(f"Certificate for {hostname} obtained.")
@@ -703,24 +859,69 @@ class ServerProvisioner:
             self._log(f"❌ Failed to obtain certificate for {hostname}: {e}")
             return False
 
-    def _sync_single_route(self, c: Connection, tunnel: dict, server_ip: str) -> bool:
+    def _sync_single_route(self, c: Connection, tunnel: dict, server_ip: str,
+                           ipv6: bool = False) -> bool:
         """Writes the Nginx site + stream configs and firewall rules for one tunnel."""
         hostname = (tunnel.get('hostname') or '').strip()
         remote_port = str(tunnel.get('remote_port', '')).strip()
         is_wildcard = hostname.startswith('*.')
 
-        host_pattern = r'\*\.[a-zA-Z0-9.-]+' if is_wildcard else r'[a-zA-Z0-9.-]+'
-        if not re.fullmatch(host_pattern, hostname or ''):
+        hostname_ok = (self._HOSTNAME_RE.fullmatch(hostname[2:])
+                       if is_wildcard
+                       else self._HOSTNAME_RE.fullmatch(hostname or ''))
+        if not hostname_ok:
             self._log(f"❌ Skipping tunnel with invalid hostname '{hostname}'.")
             return False
-        if not remote_port.isdigit():
+        if not remote_port.isdigit() or not (0 < int(remote_port) <= 65535):
             self._log(f"❌ Skipping {hostname}: invalid remote port '{remote_port}'.")
             return False
 
         conf_name = self._conf_name(hostname)
         self._log(f"--- Syncing route for {hostname} (app port {remote_port}) ---")
 
-        http_ports, stream_ports = self._parse_extra_ports(tunnel.get('extra_ports', ''))
+        http_ports, stream_specs = self._parse_extra_ports(tunnel.get('extra_ports', ''))
+        # Nginx `listen` has no range syntax — expand lo-hi into per-port
+        # entries so each gets its own stream server block.
+        stream_ports = []
+        for spec in stream_specs:
+            if spec['range']:
+                lo, hi = (int(x) for x in spec['port'].split('-'))
+                if hi - lo + 1 > self.MAX_STREAM_PORTS:
+                    self._log(f"⚠️ Skipping stream range {spec['port']}: "
+                              f"exceeds {self.MAX_STREAM_PORTS} ports.")
+                    continue
+                for port in range(lo, hi + 1):
+                    stream_ports.append({'port': port, 'udp': spec['udp']})
+            else:
+                stream_ports.append({'port': spec['port'], 'udp': spec['udp']})
+
+        allowed_ips, rejected_ips = self._parse_allowed_ips(tunnel.get('allowed_ips', ''))
+        for bad in rejected_ips:
+            self._log(f"⚠️ Skipping invalid allow-list entry '{bad}' for {hostname}.")
+
+        rate_limit = self._parse_rate_limit(tunnel.get('rate_limit', ''))
+        if rate_limit is None:
+            self._log(f"⚠️ Invalid rate limit '{tunnel.get('rate_limit')}' for {hostname}; "
+                      "expected e.g. '10r/s' or '100r/m'. Ignoring.")
+            rate_limit = ''
+        rate_zone = self._rate_zone_name(hostname) if rate_limit else ''
+        # Zone files go in sites-available/sites-enabled, not conf.d: that
+        # include already sits in http context (where limit_req_zone is
+        # legal), so the zone piggybacks on the include every route needs —
+        # and the existing site-file sudoers rules cover it.
+        zone_path = f"/etc/nginx/sites-available/{rate_zone}" if rate_zone else ''
+        zone_ok = False
+        if rate_zone:
+            try:
+                self._upload_config(
+                    c, f"limit_req_zone $binary_remote_addr zone={rate_zone} "
+                       f"rate={rate_limit};\n", zone_path)
+                c.sudo(f'ln -sfn {zone_path} /etc/nginx/sites-enabled/', hide=True)
+                zone_ok = True
+                self._log(f"Rate limit zone written for {hostname} ({rate_limit}).")
+            except Exception as e:
+                self._log(f"⚠️ Could not write rate-limit zone ({e}); "
+                          "syncing without it.")
 
         # Stage 1: ensure certificate exists before referencing it in the final config.
         # Wildcards can't use HTTP-01: reuse an existing wildcard cert if one
@@ -769,6 +970,8 @@ class ServerProvisioner:
                 proxy_timeout=proxy_timeout,
                 allowed_ips=allowed_ips,
                 auth_file=auth_file,
+                rate_zone=rate_zone if zone_ok else '',
+                ipv6=ipv6,
             )
             site_path = f"/etc/nginx/sites-available/{conf_name}"
             self._upload_config(c, content, site_path)
@@ -778,13 +981,20 @@ class ServerProvisioner:
             self._log(f"❌ Failed to write site config for {hostname}: {e}")
             return False
 
+        # Remove a stale zone file only after the site no longer references it
+        if not zone_ok:
+            stale_zone = self._rate_zone_name(hostname)
+            c.sudo(f'rm -f /etc/nginx/sites-enabled/{stale_zone}', warn=True, hide=True)
+            c.sudo(f'rm -f /etc/nginx/sites-available/{stale_zone}', warn=True, hide=True)
+
         # Stage 3: write raw stream (TCP/UDP) config if any extra stream ports exist
         stream_path = f"/etc/nginx/streams-available/{conf_name}"
         try:
             if stream_ports:
                 c.sudo('mkdir -p /etc/nginx/streams-available /etc/nginx/streams-enabled', hide=True)
                 template = self.jinja_env.get_template('nginx_stream.conf.j2')
-                content = template.render(stream_ports=stream_ports, server_ip=server_ip)
+                content = template.render(stream_ports=stream_ports, server_ip=server_ip,
+                                          allowed_ips=allowed_ips, ipv6=ipv6)
                 self._upload_config(c, content, stream_path)
                 c.sudo(f'ln -sfn {stream_path} /etc/nginx/streams-enabled/', hide=True)
                 self._log(f"Stream config written for {hostname} ({len(stream_ports)} port(s)).")
@@ -815,12 +1025,25 @@ class ServerProvisioner:
             previous = {line.strip() for line in result.stdout.splitlines() if line.strip()}
             stale = previous - current_hostnames
             for hostname in stale:
+                # Manifest entries are interpolated into sudo rm commands —
+                # skip anything that isn't a plausible hostname (e.g. a
+                # legacy entry written before validation existed).
+                if not self._HOSTNAME_RE.fullmatch(hostname):
+                    self._log(f"⚠️ Skipping malformed manifest entry: {hostname!r}")
+                    continue
                 self._log(f"Removing stale Nginx configs for {hostname}...")
                 c.sudo(f'rm -f /etc/nginx/sites-available/{hostname}', warn=True, hide=True)
                 c.sudo(f'rm -f /etc/nginx/sites-enabled/{hostname}', warn=True, hide=True)
                 c.sudo(f'rm -f /etc/nginx/streams-available/{hostname}', warn=True, hide=True)
                 c.sudo(f'rm -f /etc/nginx/streams-enabled/{hostname}', warn=True, hide=True)
                 c.sudo(f'rm -f /etc/nginx/htpasswd-{hostname}', warn=True, hide=True)
+                # Rate-limit zone names derive from the hostname at sync time;
+                # for wildcard entries the manifest holds the sanitized
+                # conf_name, so clear both naming variants.
+                for host_variant in {hostname, hostname.replace('wildcard.', '*.', 1)}:
+                    zone = self._rate_zone_name(host_variant)
+                    c.sudo(f'rm -f /etc/nginx/sites-available/{zone}', warn=True, hide=True)
+                    c.sudo(f'rm -f /etc/nginx/sites-enabled/{zone}', warn=True, hide=True)
 
             manifest = "".join(f"{h}\n" for h in sorted(current_hostnames))
             self._upload_config(c, manifest, self.MANIFEST_PATH)
@@ -830,90 +1053,3 @@ class ServerProvisioner:
         except Exception as e:
             self._log(f"❌ Failed to clean up stale configs: {e}")
             return False
-
-    # =========================================================================
-    # Administrative helpers (key- or password-authenticated)
-    # =========================================================================
-
-    def check_port_status(self, port: int) -> tuple[bool, dict | None, str]:
-        """
-        Checks if a given port is in use on the remote server using admin credentials.
-        Returns a tuple: (success, process_info, message).
-        process_info format: {'pid': '1234', 'command': 'sshd', 'user': 'tunnel'}
-        """
-        self._log(f"[Admin Check] Checking status of port {port} on {self.host} as '{self.admin_user}'...")
-        try:
-            with self._connect() as c:
-                # Use lsof: -iTCP:port, -sTCP:LISTEN, -P (no port names), -n (no host names)
-                # -Fpcu outputs parsable lines: p<PID>, c<COMMAND>, u<USER>
-                result = c.sudo(f'lsof -iTCP:{port} -sTCP:LISTEN -P -n -Fpcu', warn=True, hide=True)
-
-                if result.failed or not result.stdout.strip():
-                    msg = f"Port {port} is free."
-                    self._log(f"[Admin Check] {msg}")
-                    return True, None, msg
-
-                lines = result.stdout.strip().split('\n')
-                info = {}
-                current_pid = None
-                # Parse the -Fpcu output (e.g., p1234, csshd, u-tunnel)
-                # Assumes output per process starts with 'p'
-                for line in lines:
-                    if not line: continue
-                    type_char = line[0]
-                    value = line[1:]
-                    if type_char == 'p':
-                        current_pid = value
-                        info = {'pid': current_pid} # Start new info dict for this PID
-                    elif current_pid: # Only add if we have a current PID context
-                        if type_char == 'c': info['command'] = value
-                        if type_char == 'u': info['user'] = value
-
-                # Return the info for the *last* process found (usually only one listener)
-                if 'pid' in info:
-                    msg = f"Port {port} is in use by PID {info['pid']} ({info.get('command', 'N/A')}, user {info.get('user', 'N/A')})."
-                    self._log(f"[Admin Check] {msg}")
-                    return True, info, msg
-                else:
-                    # Fallback if parsing fails but output was found
-                    self._log(f"[Admin Check] Port {port} is in use, but PID/details could not be reliably parsed.")
-                    return True, {'pid': 'Unknown'}, "Port in use, details unknown"
-
-        except Exception as e:
-            msg = f"❌ Failed to check port {port} using admin creds: {e}"
-            self._log(f"[Admin Check] {msg}")
-            logging.error(msg, exc_info=True)
-            return False, None, msg
-
-
-    def kill_process_on_port(self, port: int) -> tuple[bool, str]:
-        """Finds and kills the process listening on the given port using admin credentials."""
-        success, info, msg = self.check_port_status(port)
-        if not success:
-            return False, f"Could not check port status before killing: {msg}"
-        if not info or 'pid' not in info:
-            return True, f"No process found to kill on port {port}."
-
-        pid = info['pid']
-        if pid == 'Unknown':
-             return False, "Cannot kill process: PID is unknown."
-
-        self._log(f"[Admin Action] Attempting to kill process with PID {pid} on port {port}...")
-        try:
-            with self._connect() as c:
-                c.sudo(f'kill -9 {pid}', hide=True) # Force kill
-                msg = f"Successfully killed process {pid} on port {port}."
-                self._log(f"[Admin Action] {msg}")
-                # Verify it's gone
-                time.sleep(0.5)
-                success, info_after, _ = self.check_port_status(port)
-                if success and not info_after:
-                    self._log("[Admin Action] Verified process is no longer listening.")
-                else:
-                    self._log("[Admin Action] Warning: Process may not have been killed or another took its place.")
-                return True, msg
-        except Exception as e:
-            msg = f"❌ Failed to kill process {pid} using admin creds: {e}"
-            self._log(f"[Admin Action] {msg}")
-            logging.error(msg, exc_info=True)
-            return False, msg

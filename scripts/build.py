@@ -8,7 +8,9 @@ import io
 import logging
 import toml
 import shutil
+import hashlib
 import tempfile
+import subprocess
 import sys # Added for sys.platform check
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -57,13 +59,78 @@ def _exe_name(base: str) -> str:
     return base + ('.exe' if sys.platform == 'win32' else '')
 
 
-def _fetch_binary(url: str, dest_dir: str, exe_name: str) -> bool:
+def _verify_checksum(content: bytes, checksum_url: str, archive_name: str) -> bool:
+    """Verifies content against the vendor-published sha256 manifest
+    (frp_sha256_checksums.txt / sha256sum.txt) at checksum_url.
+
+    Returns False only on a *detected mismatch* — if the manifest can't be
+    fetched or doesn't list the archive we warn and continue (upstream
+    naming has varied between releases)."""
+    try:
+        resp = requests.get(checksum_url, timeout=30)
+        resp.raise_for_status()
+    except requests.RequestException as e:
+        logging.warning(f"Could not fetch checksum manifest ({e}); download unverified.")
+        return True
+
+    expected = None
+    for line in resp.text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[-1].lstrip('*') == archive_name:
+            expected = parts[0].lower()
+            break
+    if not expected:
+        logging.warning(f"{archive_name} not listed in checksum manifest; download unverified.")
+        return True
+
+    actual = hashlib.sha256(content).hexdigest()
+    if actual != expected:
+        logging.error(f"CHECKSUM MISMATCH for {archive_name}: got {actual}, expected {expected}. Refusing to use this archive.")
+        return False
+    logging.info(f"Checksum verified for {archive_name}.")
+    return True
+
+
+def _extract_tar_safe(t: tarfile.TarFile, dest: str):
+    """Python <3.12 lacks extractall(filter='data') — reject members that
+    would resolve outside dest or are links before extracting."""
+    dest_real = os.path.realpath(dest)
+    for m in t.getmembers():
+        target = os.path.realpath(os.path.join(dest_real, m.name))
+        if not (target == dest_real or target.startswith(dest_real + os.sep)):
+            raise tarfile.TarError(f"unsafe archive member: {m.name}")
+        if m.issym() or m.islnk():
+            raise tarfile.TarError(f"link member not allowed: {m.name}")
+    t.extractall(dest)
+
+
+def _binary_version_matches(exe_path: str, version: str) -> bool:
+    """Runs '<exe> --version' and checks the reported version matches the
+    configured one — a committed binary must not silently pin an older
+    release than pyproject declares."""
+    plain = version.lstrip('v')
+    try:
+        result = subprocess.run(
+            [exe_path, '--version'], capture_output=True, text=True, timeout=20,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+        )
+        out = f"{result.stdout}\n{result.stderr}"
+        return bool(plain) and plain in out
+    except Exception as e:
+        logging.warning(f"Could not query version of {exe_path} ({e}); will re-download.")
+        return False
+
+
+def _fetch_binary(url: str, dest_dir: str, exe_name: str, checksum_url: str = None) -> bool:
     """Downloads a release archive (zip or tar.gz) and extracts exe_name
     plus any LICENSE/README files into dest_dir."""
     try:
         logging.info(f"Downloading from {url} ...")
         response = requests.get(url, stream=True, timeout=60)
         response.raise_for_status()
+        if checksum_url and not _verify_checksum(
+                response.content, checksum_url, url.rsplit('/', 1)[-1]):
+            return False
         logging.info("Download complete. Extracting...")
         os.makedirs(dest_dir, exist_ok=True)
         dest_path = os.path.join(dest_dir, exe_name)
@@ -78,7 +145,7 @@ def _fetch_binary(url: str, dest_dir: str, exe_name: str) -> bool:
                     try:
                         t.extractall(temp_dir, filter='data')
                     except TypeError:
-                        t.extractall(temp_dir) # Python <3.12 lacks filter=
+                        _extract_tar_safe(t, temp_dir) # Python <3.12 lacks filter=
 
             found = False
             for root, _dirs, files in os.walk(temp_dir):
@@ -124,16 +191,24 @@ def download_syncthing(version: str) -> bool:
     exe_path = os.path.join(syncthing_dir, exe_name)
 
     if os.path.exists(exe_path):
-        logging.info(f"Syncthing executable already exists at {exe_path}. Skipping download.")
-        return True
+        if _binary_version_matches(exe_path, version):
+            logging.info(f"Syncthing executable already exists at {exe_path} and matches {version}. Skipping download.")
+            return True
+        logging.warning(f"Existing {exe_name} does not report {version}; re-downloading.")
+        try:
+            os.remove(exe_path)
+        except OSError as e:
+            logging.error(f"Could not remove stale {exe_path}: {e}")
+            return False
 
     os_name, arch = _os_arch()
     if os_name == 'darwin':
         os_name = 'macos' # Syncthing's asset naming
     ext = 'zip' if os_name in ('windows', 'macos') else 'tar.gz'
     url = f"https://github.com/syncthing/syncthing/releases/download/{version}/syncthing-{os_name}-{arch}-{version}.{ext}"
+    checksum_url = f"https://github.com/syncthing/syncthing/releases/download/{version}/sha256sum.txt"
 
-    return _fetch_binary(url, syncthing_dir, exe_name)
+    return _fetch_binary(url, syncthing_dir, exe_name, checksum_url)
 
 
 def download_frp(version: str) -> bool:
@@ -148,8 +223,15 @@ def download_frp(version: str) -> bool:
     exe_path = os.path.join(frp_dir, exe_name)
 
     if os.path.exists(exe_path):
-        logging.info(f"{exe_name} already exists at {exe_path}. Skipping download.")
-        return True
+        if _binary_version_matches(exe_path, version):
+            logging.info(f"{exe_name} already exists at {exe_path} and matches {version}. Skipping download.")
+            return True
+        logging.warning(f"Existing {exe_name} does not report {version}; re-downloading.")
+        try:
+            os.remove(exe_path)
+        except OSError as e:
+            logging.error(f"Could not remove stale {exe_path}: {e}")
+            return False
 
     # GitHub tag is 'vX.Y.Z', archive name drops the 'v' prefix
     tag = version if version.startswith('v') else f"v{version}"
@@ -157,8 +239,9 @@ def download_frp(version: str) -> bool:
     os_name, arch = _os_arch()
     ext = 'zip' if os_name == 'windows' else 'tar.gz'
     url = f"https://github.com/fatedier/frp/releases/download/{tag}/frp_{plain_version}_{os_name}_{arch}.{ext}"
+    checksum_url = f"https://github.com/fatedier/frp/releases/download/{tag}/frp_sha256_checksums.txt"
 
-    return _fetch_binary(url, frp_dir, exe_name)
+    return _fetch_binary(url, frp_dir, exe_name, checksum_url)
 
 
 if __name__ == '__main__':

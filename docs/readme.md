@@ -30,10 +30,12 @@ NerazimNet is a robust, multi-device reverse tunnel management application for W
 ## **Core Features 🚀**
 
 * **One-Click Server Provisioning**: Automatically configures a fresh Linux server with the **frps** daemon (QUIC), Nginx, Certbot, an admin SSH key, and a firewall.  
-* **Effortless Tunnel Management**: Create, start, stop, edit, and delete tunnels with a clean, intuitive UI.  
-* **Multi-Device Sync**: Uses a bundled **Syncthing** instance to automatically and securely sync your encrypted configuration across all your devices.  
+* **Effortless Tunnel Management**: Create, start, stop, edit, and delete tunnels with a clean, intuitive UI — all lists are native widgets with resizable columns and collapsible per-server groups.
+* **Multi-Device Sync**: Uses a bundled **Syncthing** instance to automatically and securely sync your encrypted configuration across all your devices — pair them either direction (generate an invite on one, accept it on the other).  
 * **Real-Time Status & Logs**: Tunnels show their live status (**Connecting**, **Connected**, **Error**) via the frpc admin API. View detailed FRP daemon logs directly within the app.  
-* **Rock-Solid Security**: All configuration is encrypted at rest with a **master password** and a **recovery key** system.  
+* **Rock-Solid Security**: All configuration is encrypted at rest with a **master password** and a **recovery key** system, plus a session **auto-lock** and exponential-backoff unlock throttling.
+* **Scalable, Themed UI**: Dark and light themes plus a persisted **UI Scale** setting (100–200%) that resizes text, rows, buttons, and inputs consistently.
+* **Encrypted Backups & Update Checks**: Export your encrypted config and keys as a zip from Settings, and check for new releases without leaving the app.
 * **System Tray Integration**: Runs quietly in the background and can be managed from the system tray (Windows/Linux; on macOS the app lives in the Dock).
 * **Desktop Notifications**: Get alerted when a tunnel drops unexpectedly and when it reconnects.
 
@@ -125,6 +127,8 @@ A dialog will ask for the server's **administrative credentials** (e.g., root us
 
 Provisioning installs and configures: **frps** (systemd service, QUIC + TCP on port 7000, token auth; CPU architecture auto-detected — amd64 and arm64 supported), **Nginx**, **Certbot**, and **UFW** rules. The server's **Admin User** and **Certbot Email** are stored on the server record for later route syncs, and the status changes to **"✅ Ready"** when complete.
 
+Each server record also has an **FRP Transport** setting: **Auto** (the default) tries QUIC first and automatically falls back to TCP, then WebSocket, when proxies can't connect for ~60 seconds — e.g. on networks that block UDP. You can also pin a transport explicitly.
+
 Note: If provisioning fails with a key error, generate or point to keys via **Settings -> SSH Keys** ("Generate New Key Pair" button).  
 <!-- retake server-provision-fail-00.png: optional — error dialog is unchanged, still shows old theme -->
 
@@ -152,10 +156,11 @@ Click "Add Tunnel". Fill in the details for your local service.
 * **Max Upload Size:** Optional `client_max_body_size` override (10 MB / 100 MB / 1 GB / Unlimited). Nginx's default 1 MB limit otherwise rejects larger uploads with `413`.
 * **Proxy Timeout:** Optional `proxy_read_timeout` in seconds for long-running requests such as LLM streams or large exports.
 * **Auth User / Auth Password:** Optional basic-auth gate on the route — Nginx prompts for credentials before proxying (apr1-md5 htpasswd file on the VPS).
-* **Allowed IPs:** Optional comma-separated IPs/CIDRs (e.g., `1.2.3.4, 10.0.0.0/8`). When set, all other clients get `403`.
+* **Allowed IPs:** Optional comma-separated client IP/CIDR allow list (e.g., `203.0.113.7, 10.0.0.0/8`). Enforced by Nginx on the VPS — denied clients never reach your service. Applies to the hostname's HTTPS routes *and* its layer-4 stream ports. Empty = allow everyone.
+* **Rate Limit:** Optional per-client request cap, e.g. `10r/s` or `100r/m` (a bare number means requests/second). Enforced by Nginx with a burst allowance of 20; over-limit clients get HTTP 429. Empty = unlimited.
 * **Auto-start on this device:** Starts the tunnel automatically when the app launches.
 
-**On Save**, NerazimNet synchronizes the server's Nginx config and requests the SSL certificate over admin SSH (using your automation key — no password needed once provisioned).
+**On Save**, NerazimNet synchronizes the server's Nginx config and requests the SSL certificate over admin SSH (using your automation key — no password needed once provisioned). It also checks that the hostname resolves to the server and warns if DNS doesn't point there yet — the tunnel is still saved so you can fix DNS afterward.
 
 
 <img src="./images/add-tunnel-01.png" alt="NerazimNet - Add New Tunnel Dialog (Tunnel to Device)" width="300">  
@@ -192,7 +197,7 @@ Click "Collapse" to get more space.
 <img src="./images/start-collapsed-00.png" alt="NerazimNet - Collapsed Sidebar View" width="300">
 
 System Tray  
-The app runs in the system tray (Windows/Linux). Note that quitting the app leaves your tunnels running — see Section 6.2. Desktop notifications alert you when a running tunnel drops unexpectedly and when it reconnects (tray balloon on Windows, Notification Center on macOS, `notify-send` on Linux).  
+The app runs in the system tray (Windows/Linux) with a menu to Show, Start/Stop All Tunnels, **Lock** the session, or Quit. Note that quitting the app leaves your tunnels running — see Section 6.2. Desktop notifications alert you when a running tunnel drops unexpectedly and when it reconnects (tray balloon on Windows, Notification Center on macOS, `notify-send` on Linux).  
 
 <img src="./images/systray-icon-00.png" alt="NerazimNet - Icon in System Tray" width="300">  
 <img src="./images/systray-click-00.png" alt="NerazimNet - System Tray Menu" width="300">
@@ -200,7 +205,7 @@ The app runs in the system tray (Windows/Linux). Note that quitting the app leav
 ### **Settings Tabs**
 
 Settings -> Devices  
-Invite other devices to sync your config. On Windows this tab also has a **Network** section with **"Fix Firewall Access"** — an elevated repair that recreates the Windows Firewall rules for the bundled Syncthing/FRP binaries if a prompt was denied.  
+Pair other devices to sync your config — **"Invite Another Device"** generates an invite string to copy over, and **"Accept Invite"** lets this device join a share generated elsewhere (the string is `device_id|folder_label`). The list shows every paired device; remove one with the button below it. On Windows this tab also has a **Network** section with **"Fix Firewall Access"** — an elevated repair that recreates the Windows Firewall rules for the bundled Syncthing/FRP binaries if a prompt was denied.  
 
 <img src="./images/start-02.png" alt="NerazimNet Settings - Devices Tab" width="300">
 
@@ -213,12 +218,12 @@ Settings -> DNS
 Optional **Cloudflare DNS sync**: paste an API token with Zone.DNS edit permission and route sync will auto-create each tunnel's A record (including `*.` wildcard records) pointing at the server. Leave blank to keep managing DNS manually — nothing changes.  
 
 Settings -> Password  
-Manage your master password and view your recovery key.  
+Manage your master password, view your recovery key, and configure the **Session Lock**: auto-lock after 5/15/30/60 minutes of inactivity (or lock instantly with **Lock Now** — also available from the tray menu). Locking hides the UI behind the password prompt while tunnels and sync keep running. This tab also has **Export Encrypted Backup** (a zip of `SyncData/` and `ssh_keys/` — the encrypted state only; plaintext files like frp configs and the Syncthing device key are deliberately excluded) and a **Check for Updates** button.  
 
 <img src="./images/start-04.png" alt="NerazimNet Settings - Password Tab" width="300">
 
 Settings -> Appearance  
-Change the app theme.  
+Switch between the dark **nerazim** and **nerazim-light** themes, and set **UI Scale** (100%–200%) — the choice is persisted and resizes list text, column headers, buttons, inputs, and dialogs consistently.  
 
 <img src="./images/start-05.png" alt="NerazimNet Settings - Appearance Tab" width="300">
 
@@ -249,11 +254,21 @@ All configuration data is encrypted at rest to maintain confidentiality, integri
 
 | Component | Specification | Description |
 | :---- | :---- | :---- |
-| **Data Encryption** | **AES-256 Symmetric Encryption** (via Fernet) | All configuration objects are individually encrypted before being written to disk. |
+| **Data Encryption** | **AES-128-CBC + HMAC-SHA256** (via Fernet) | All configuration objects are individually encrypted and authenticated before being written to disk. |
 | **Key Derivation** | **PBKDF2-HMAC-SHA256** | The encryption key is derived from the Master Password using **480,000 iterations** to resist brute-force attacks. |
-| **SSH Keys** | **RSA 2048-bit Key Pair** | Automatically generated with public_exponent=65537. Keys are stored in the `ssh_keys` folder of the platform app-data directory (see Section 2). |
+| **SSH Keys** | **RSA 2048-bit Key Pair** | Automatically generated with public_exponent=65537. Keys are stored in the `ssh_keys` folder of the platform app-data directory (see Section 2) with `0700`/`0600` permissions. |
+| **SSH Host Keys** | **Trust-on-first-use** | Provisioning connections verify the server against `~/.ssh/known_hosts`, persisting first-seen keys — a changed key aborts the connection instead of silently succeeding. |
 | **FRP Token** | **32-char random secret** | Generated once via `secrets.token_urlsafe` and stored encrypted in `credentials.json`; authenticates frpc→frps. |
+| **frpc Admin API** | **Per-server random basic auth** | The loopback status API (`127.0.0.1`) requires a random per-server password stored only in the `0600` frpc config — other local processes can't read or mutate tunnel state. |
+| **Unlock Throttling** | **Exponential backoff** | Failed unlock attempts enforce a doubling delay (up to 60s) on top of the deliberately-expensive key derivation. |
+| **Atomic Writes** | **tempfile + rename** | Every synced file (index, credentials, patches, manifests) is written to a temp file and atomically renamed, so a crash can never leave a torn file that Syncthing would propagate. |
+| **Per-Route Access Control** | **Nginx allow/deny + limit_req** | Each tunnel can restrict client IPs/CIDRs and cap per-client request rate at the VPS edge — denied or throttled traffic never reaches the service. |
+| **frps Service** | **systemd hardening** | The frps unit runs with `NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`, and restricted address families/capabilities; kernel UDP buffers are raised via sysctl for QUIC throughput. |
 | **Recovery System** | **Encrypted Recovery Key** | Provides a unique, high-entropy key as the sole mechanism for data recovery if the Master Password is lost. |
+
+**Trust boundaries worth knowing:** HTTPS routes are terminated by Nginx on your VPS, so the provider (and anyone who can observe port 443) sees hostnames and traffic volumes, not payloads — the TLS session ends at your server, not ours (there is no "ours"). Authentication in front of a route is your service's job unless you set an **Allowed IPs** list: raw TCP/UDP stream ports especially carry no sign-in — whatever you expose there must authenticate itself. The FRP token authenticates devices to *your* frps only; it never leaves your config store.
+
+**Stopping or deleting a tunnel** drops it on both ends: `frpc reload` removes the proxy client-side, and the next route sync deletes the Nginx site — existing connections drain at Nginx's graceful-reload timeout while new ones are refused immediately.
 
 ### **6.2 Tunnel Execution and Control (TunnelManager + DaemonRunner)**
 
@@ -261,9 +276,9 @@ Tunnels are **persistent** — they keep running when the app is closed and star
 
 * **Background daemon**: frpc processes are owned by a headless supervisor (`NerazimNet --daemon`), registered with the OS the first time a tunnel starts — a **Scheduled Task** on Windows (own-user logon trigger + restart-on-failure, no admin needed), a **systemd --user** unit on Linux, or a **LaunchAgent** on macOS. Closing the app leaves tunnels up; use the app's Stop buttons to actually tear them down.
 * **FRP Client**: The bundled **frpc** binary is configured via a dynamically generated `frpc_<server>.toml` per server in `frp/` under the platform app-data directory. The GUI writes/deletes these configs; the daemon spawns, supervises, and stops frpc to match.
-* **QUIC Transport**: Tunnels multiplex over a single QUIC (UDP/7000) connection with TLS, eliminating per-tunnel port collisions and reducing latency.
+* **QUIC Transport**: Tunnels multiplex over a single QUIC (UDP/7000) connection with TLS, eliminating per-tunnel port collisions and reducing latency. In **Auto** mode, if no proxy on a server connects for ~60s the manager restarts frpc on the next transport in the chain (**QUIC → TCP → WebSocket**) — TCP/7000 is always open on provisioned servers, so tunnels survive UDP-blocked networks.
 * **Hot Reload**: Starting or stopping a tunnel rewrites `frpc.toml` and issues `frpc reload`, adopting new routes without dropping other proxies.
-* **Status via Admin API**: Tunnel health is read from each daemon's frpc admin API (`/api/status` on 127.0.0.1, ports allocated from 7400 upward per server, recovered from on-disk configs across restarts).
+* **Status via Admin API**: Tunnel health is read from each daemon's frpc admin API (`/api/status` on 127.0.0.1, ports allocated from 7400 upward per server, recovered from on-disk configs across restarts). The API requires per-server random basic-auth credentials — loopback binding alone still exposes it to other local processes.
 * **Logging**: Each frpc daemon logs to `logs/frpc_<server>.log` in the app data directory; the tunnel log viewer tails it.
 * **Graceful Termination**: The daemon signals the frpc process group on shutdown — `taskkill` on Windows, `SIGTERM` on macOS/Linux.
 
@@ -273,16 +288,19 @@ Configuration state is decentralized, version-controlled, and synchronized acros
 
 * **Storage Location**: All encrypted data lives in `SyncData` under the platform app-data directory — `%APPDATA%\NerazimNet` on Windows, `~/Library/Application Support/NerazimNet` on macOS, `~/.config/nerazimnet` on Linux.  
 * **File Indexing**: The ConfigManager maintains a central **_index.json** file for efficient lookup of all configuration objects (tunnels, servers, devices).  
-* **Version History**: Changes are recorded as lightweight **patch files** (e.g., YYYYMMDDTHHMMSS_file_id.patch) generated using the **diff-match-patch** library.  
+* **Version History**: Changes are recorded as lightweight **patch files** (e.g., YYYYMMDDTHHMMSS_file_id.patch) generated using the **diff-match-patch** library. Per-file history is capped (squashed into a snapshot patch) so `SyncData` can't grow without bound, and manifests are kept longer to drive the History view timeline.
+* **Write Path**: A save updates in-memory state directly and appends one encrypted patch — replaying (and re-deriving keys for) the full history on every write would block the UI for seconds. Edits synced in from other devices are merged by a background poll that replays history only when the SyncData directory actually changed.
+* **Conflict Handling**: If two devices edit the same object offline, the divergent patch chain is truncated at the fork deterministically (every replica computes the same point) and the user is warned once per file — state stays consistent rather than silently corrupting.
 * **Synchronization**: The application manages an embedded **Syncthing** binary, controlling the P2P sync process via its **REST API**.
 
 ### **6.4 Automated Server Provisioning (ServerProvisioner)**
 
 The ServerProvisioner uses **Fabric** to execute secure, idempotent setup on a remote Linux VPS.
 
-* **Services Provisioned**: Installs and configures **frps** (as a systemd service), **Nginx**, **Certbot**, and **UFW**.  
+* **Services Provisioned**: Installs and configures **frps** (as a hardened systemd service — `NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`, syscall/namespace restrictions), **Nginx**, **Certbot**, and **UFW**.  
+* **QUIC Tuning**: `net.core.rmem_max`/`wmem_max` are raised to 7.5 MB via `/etc/sysctl.d/` — frp's QUIC transport is throughput-limited by the kernel's small default UDP buffers.  
 * **Firewall Policy**: UFW is configured to allow inbound traffic on **TCP/22** (admin SSH), **TCP/80**, **TCP/443**, and **7000 TCP+UDP** (FRP control channel + QUIC).  
-* **Route Sync**: Nginx server blocks and Let's Encrypt certificates are provisioned up-front over admin SSH whenever a tunnel is saved, instead of lazily on connect.  
+* **Route Sync**: Nginx server blocks and Let's Encrypt certificates are provisioned up-front over admin SSH whenever a tunnel is saved, instead of lazily on connect. Per-tunnel **IP allow lists** and **rate-limit zones** (`nrz_*` files in sites-enabled — valid http-context directives riding the same include every route uses) are written in the same pass. `[::]` listeners are added automatically when the server's kernel has IPv6 enabled, so AAAA records work too.  
 * **Key-Based Admin Access**: The automation public key is deployed to the admin user during provisioning, with scoped NOPASSWD sudo rules for route sync.  
 * **Configuration Templating**: **Jinja2** is used to dynamically generate and deploy `frps.toml` and Nginx configuration files on the remote server.
 

@@ -2,7 +2,6 @@ import subprocess
 import logging
 import os
 import time
-import threading
 import xml.etree.ElementTree as ET
 import sys # <-- Added import
 import socket
@@ -68,10 +67,23 @@ class SyncthingManager:
         # --- Clean up any orphaned background processes holding the database lock ---
         try:
             if sys.platform == 'win32':
-                wmic_path = self.syncthing_exe_path.replace('\\', '\\\\')
-                subprocess.run(f'wmic process where "ExecutablePath=\'{wmic_path}\'" call terminate', shell=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+                # wmic was removed in Windows 11 24H2 — use PowerShell CIM
+                # (present on all supported Windows), taskkill as fallback.
+                escaped = self.syncthing_exe_path.replace('\\', '\\\\').replace("'", "''")
+                ps_cmd = ("Get-CimInstance Win32_Process -Filter \"ExecutablePath='"
+                          + escaped + "'\" | Invoke-CimMethod -Name Terminate | Out-Null")
+                result = subprocess.run(
+                    ['powershell', '-NoProfile', '-NonInteractive', '-Command', ps_cmd],
+                    capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
+                    timeout=20)
+                if result.returncode != 0:
+                    subprocess.run(
+                        ['taskkill', '/F', '/IM', os.path.basename(self.syncthing_exe_path)],
+                        capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
+                        timeout=15)
             else:
-                subprocess.run(["pkill", "-f", self.syncthing_exe_path], capture_output=True)
+                subprocess.run(["pkill", "-f", self.syncthing_exe_path],
+                               capture_output=True, timeout=10)
             time.sleep(1) # Give the OS a moment to release file locks
         except Exception as e:
             logging.debug(f"Zombie cleanup failed or skipped: {e}")
@@ -121,11 +133,14 @@ class SyncthingManager:
                 # Use CREATE_NO_WINDOW to hide console on Windows
                 creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
 
-                # Start the process
+                # Start the process — DEVNULL both stdout and stderr.
+                # stderr=PIPE was a deadlock risk: syncthing logs to --logfile,
+                # but if it ever writes >64KB to stderr the pipe fills and
+                # the process stalls before we ever call communicate().
                 self.process = subprocess.Popen(
                     command_parts, shell=False,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, # Discard stdout to prevent buffer lockups
-                    text=True, encoding='utf-8', errors='replace', # Decode output as text
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    text=True, encoding='utf-8', errors='replace',
                     creationflags=creationflags
                 )
 
@@ -137,7 +152,9 @@ class SyncthingManager:
                     stdout_data, stderr_data = "", ""
                     try:
                         # Try to get output if process ended quickly
-                        stdout_data, stderr_data = self.process.communicate(timeout=1)
+                        _out, _err = self.process.communicate(timeout=1)
+                        stdout_data = _out or ""
+                        stderr_data = _err or ""
                     except subprocess.TimeoutExpired:
                         logging.warning("Syncthing process ended but failed to get output quickly.")
                     except Exception as comm_e:
@@ -362,7 +379,7 @@ class SyncthingManager:
                 config.setdefault('folders', []).append(new_folder_config)
 
                 # Post the updated config back to Syncthing
-                self.api_client.system.post_config(config)
+                self.api_client.system.set_config(config)
                 logging.info(f"Successfully added folder '{self.folder_label}' to Syncthing config.")
                 # Syncthing might need a restart or API call to rescan/apply immediately
                 try:
@@ -441,7 +458,7 @@ class SyncthingManager:
             # 3. Post config only if changes were made
             if not device_exists or folder_updated:
                  logging.info("Posting updated configuration to Syncthing.")
-                 self.api_client.system.post_config(config)
+                 self.api_client.system.set_config(config)
                  return True
             else:
                  logging.info("No configuration changes needed to accept invite.")
@@ -492,7 +509,7 @@ class SyncthingManager:
             # 3. Post config only if changes were actually made
             if changes_made:
                  logging.info(f"Posting updated configuration to remove device {device_id}.")
-                 self.api_client.system.post_config(config)
+                 self.api_client.system.set_config(config)
                  logging.info(f"Successfully removed device {device_id} from config.")
             else:
                  logging.info(f"Device {device_id} not found in configuration, no changes made.")
@@ -505,14 +522,3 @@ class SyncthingManager:
             raise # Re-raise unexpected errors
 
 
-    def get_devices(self) -> list:
-        """Gets the list of configured devices from Syncthing."""
-        if not self.api_client or not self.is_running:
-             logging.warning("Cannot get devices, Syncthing API not connected.")
-             return []
-        try:
-            config = self.api_client.system.config()
-            return config.get('devices', [])
-        except Exception as e:
-            logging.error(f"Failed to get Syncthing devices: {e}")
-            return []

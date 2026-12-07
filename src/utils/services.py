@@ -14,6 +14,7 @@ import plistlib
 import subprocess
 import tempfile
 from shutil import which as shutil_which
+from utils.paths import get_app_data_dir
 
 SERVICE_LABEL = "NerazimNet Daemon"
 TASK_NAME = "NerazimNet Daemon"          # Windows Scheduled Task name
@@ -48,34 +49,6 @@ def ensure_daemon_running() -> bool:
         return False
 
 
-def unregister_daemon() -> bool:
-    """Stops and removes the OS-level daemon registration."""
-    try:
-        if sys.platform == 'win32':
-            r = subprocess.run(['schtasks', '/End', '/TN', TASK_NAME],
-                               capture_output=True, creationflags=_no_window())
-            r = subprocess.run(['schtasks', '/Delete', '/TN', TASK_NAME, '/F'],
-                               capture_output=True, creationflags=_no_window())
-            return r.returncode == 0
-        if sys.platform == 'darwin':
-            plist = _mac_plist_path()
-            subprocess.run(['launchctl', 'unload', '-w', plist], capture_output=True)
-            if os.path.exists(plist):
-                os.remove(plist)
-            return True
-        unit_dir = _linux_unit_dir()
-        subprocess.run(['systemctl', '--user', 'disable', '--now', UNIT_NAME],
-                       capture_output=True)
-        unit = os.path.join(unit_dir, UNIT_NAME)
-        if os.path.exists(unit):
-            os.remove(unit)
-        subprocess.run(['systemctl', '--user', 'daemon-reload'], capture_output=True)
-        return True
-    except Exception as e:
-        logging.error(f"Failed to unregister daemon: {e}")
-        return False
-
-
 # ------------------------------------------------------------------
 # Windows — Scheduled Task
 # ------------------------------------------------------------------
@@ -107,7 +80,19 @@ def _win_task_xml(command: list) -> str:
 """
 
 
+_win_task_state = "unknown"     # "ok" | "denied" — cached per session
+_win_run_key_tried = False      # attempt the HKCU fallback once, not per poll
+
+
 def _win_ensure_running() -> bool:
+    global _win_task_state, _win_run_key_tried
+    if _win_task_state == "denied":
+        # schtasks was refused this session — retrying every reconcile just
+        # spams errors. Keep the Run-key + detached-daemon fallback only.
+        if not _win_run_key_tried:
+            _win_run_key_tried = True
+            _win_install_run_key()
+        return _win_spawn_fallback()
     query = subprocess.run(['schtasks', '/Query', '/TN', TASK_NAME],
                            capture_output=True, creationflags=_no_window())
     if query.returncode != 0:
@@ -121,13 +106,139 @@ def _win_ensure_running() -> bool:
                                capture_output=True, creationflags=_no_window())
             if r.returncode != 0:
                 logging.error(f"schtasks create failed: {r.stderr.decode(errors='replace')}")
-                return False
+                _win_task_state = "denied"
+                _win_run_key_tried = True
+                _win_install_run_key()
+                return _win_spawn_fallback()
         finally:
             try: os.remove(xml_path)
             except OSError: pass
+    _win_task_state = "ok"
+    _win_remove_run_key()  # the task owns logon autostart; drop stale fallback
+    if _daemon_pid_alive():
+        return True
     run = subprocess.run(['schtasks', '/Run', '/TN', TASK_NAME],
                          capture_output=True, creationflags=_no_window())
-    return run.returncode == 0
+    if run.returncode == 0:
+        return True
+    # The task may not run, but a detached fallback daemon could be alive.
+    return _win_spawn_fallback()
+
+
+_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_RUN_VALUE = "NerazimNetDaemon"
+
+
+def _win_install_run_key() -> bool:
+    """schtasks denied (policy/AV) — HKCU Run key still gives logon
+    autostart without elevation. Idempotent."""
+    try:
+        import winreg
+        cmdline = subprocess.list2cmdline(get_daemon_command())
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as key:
+            try:
+                existing, _ = winreg.QueryValueEx(key, _RUN_VALUE)
+            except FileNotFoundError:
+                existing = None
+            if existing != cmdline:
+                winreg.SetValueEx(key, _RUN_VALUE, 0, winreg.REG_SZ, cmdline)
+                logging.info("Registered HKCU Run key for daemon logon autostart.")
+        return True
+    except Exception as e:
+        logging.debug(f"Run-key fallback failed: {e}")
+        return _win_install_startup_shortcut()
+
+
+def _win_install_startup_shortcut() -> bool:
+    """Last resort: a .bat in the Startup folder — a plain file write,
+    allowed on some machines that lock down registry/tasks. pythonw runs
+    without a console so the boot-time flash is minimal."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders") as key:
+            startup, _ = winreg.QueryValueEx(key, "Startup")
+    except Exception:
+        startup = os.path.join(os.getenv('APPDATA', ''),
+                               r"Microsoft\Windows\Start Menu\Programs\Startup")
+    bat_path = os.path.join(startup, 'nerazimnet-daemon.bat')
+    cmdline = subprocess.list2cmdline(get_daemon_command())
+    try:
+        if os.path.exists(bat_path):
+            with open(bat_path, encoding='utf-8') as f:
+                if cmdline in f.read():
+                    return True  # already installed
+        with open(bat_path, 'w', encoding='utf-8') as f:
+            f.write(f'@start "" {cmdline}\r\n')
+        logging.info("Registered Startup-folder launcher for daemon autostart.")
+        return True
+    except Exception as e:
+        logging.debug(f"Startup-folder fallback failed: {e}")
+        return False
+
+
+def _win_remove_run_key():
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, _RUN_VALUE)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logging.debug(f"Could not remove Run key: {e}")
+
+
+def _daemon_pid_path() -> str:
+    return os.path.join(get_app_data_dir(), 'daemon.pid')
+
+
+def _daemon_pid_alive() -> bool:
+    """True if the daemon pidfile exists and that PID is still running."""
+    try:
+        with open(_daemon_pid_path()) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return False
+    try:
+        import ctypes
+        # PROCESS_QUERY_LIMITED_INFORMATION
+        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not h:
+            return False
+        ctypes.windll.kernel32.CloseHandle(h)
+        return True
+    except Exception:
+        return False
+
+
+def _win_spawn_fallback() -> bool:
+    """schtasks denied/unavailable — spawn the daemon detached so tunnels
+    work for this session (no boot persistence)."""
+    if _daemon_pid_alive():
+        # Runs every reconcile loop — log a few times then stay quiet.
+        logged = getattr(_win_spawn_fallback, '_logged', 0)
+        if logged < 3:
+            _win_spawn_fallback._logged = logged + 1
+            logging.debug("NerazimNet daemon already running (pidfile alive).")
+        return True
+    logging.warning(
+        "Scheduled task registration denied; spawning daemon detached — "
+        "tunnels will run now but won't auto-start at logon.")
+    try:
+        DETACHED_PROCESS = 0x00000008
+        CREATE_NEW_PROCESS_GROUP = 0x00000200
+        CREATE_NO_WINDOW = 0x08000000
+        subprocess.Popen(
+            get_daemon_command(),
+            creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, close_fds=True)
+        return True
+    except Exception as e:
+        logging.error(f"Detached daemon spawn failed: {e}")
+        return False
 
 
 # ------------------------------------------------------------------
@@ -153,8 +264,11 @@ def _mac_ensure_running() -> bool:
     plist_path = _mac_plist_path()
     plist = _mac_plist_dict()
     os.makedirs(os.path.dirname(plist_path), exist_ok=True)
-    if not os.path.exists(plist_path) or \
-            plistlib.load(open(plist_path, 'rb')) != plist:
+    existing = None
+    if os.path.exists(plist_path):
+        with open(plist_path, 'rb') as f:
+            existing = plistlib.load(f)
+    if existing != plist:
         with open(plist_path, 'wb') as f:
             plistlib.dump(plist, f)
     # `load -w` is idempotent: loads if absent, no-op if already running
@@ -189,6 +303,24 @@ ExecStart={command}
 Restart=on-failure
 RestartSec=5
 
+# Hardening: the daemon only spawns frpc, reads/writes its own app-data
+# dir, and talks to the VPS + loopback admin API.
+NoNewPrivileges=true
+# 'full' not 'strict' — strict mounts $HOME read-only, which would break
+# the daemon's logs and pid file under the app-data dir.
+ProtectSystem=full
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+
 [Install]
 WantedBy=default.target
 """
@@ -201,7 +333,11 @@ def _linux_ensure_running() -> bool:
     os.makedirs(unit_dir, exist_ok=True)
     unit_path = os.path.join(unit_dir, UNIT_NAME)
     unit = _linux_unit_text()
-    if not os.path.exists(unit_path) or open(unit_path).read() != unit:
+    existing = None
+    if os.path.exists(unit_path):
+        with open(unit_path, encoding='utf-8') as f:
+            existing = f.read()
+    if existing != unit:
         with open(unit_path, 'w') as f:
             f.write(unit)
         subprocess.run(['systemctl', '--user', 'daemon-reload'], capture_output=True)

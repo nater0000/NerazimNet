@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "NerazimNet"
-version = "0.2.4"
+version = "0.4.1"
 authors = [
   { name="Nathan R", email="moso.nate.r@gmail.com" },
 ]
@@ -24,6 +24,7 @@ dependencies = [
     "fabric>=3.2.2",
     "invoke>=2.2.0",
     "customtkinter",
+    "ttkbootstrap>=2.0",
     "syncthing2",
     "diff-match-patch",
     "cryptography",
@@ -31,7 +32,6 @@ dependencies = [
     "watchdog",
     "qrcode",
     "Pillow",
-    "PyInstaller",
     "toml",
     "pystray",
     "emoji",
@@ -39,7 +39,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "PyInstaller"]
 
 [project.urls]
 "Homepage" = "https://github.com/nater0000/nerazimnet"
@@ -52,6 +52,6 @@ packages = ["src"]
 build_script = "scripts/build.py"
 installer_script = "scripts/create_installer.iss"
 # Add the Syncthing version here
-syncthing_version = "v1.29.1"
+syncthing_version = "v2.0.16"
 # FRP version (bundled frpc.exe client and provisioned frps server binary)
 frp_version = "v0.71.0"

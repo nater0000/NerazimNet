@@ -1,6 +1,7 @@
 import subprocess
 import logging
 import os
+import socket
 import sys
 import threading
 import time
@@ -9,6 +10,7 @@ import json
 import glob
 import hashlib
 import http.client
+import secrets
 from collections import deque, defaultdict
 
 import requests
@@ -16,6 +18,10 @@ import requests
 from utils.staging import stage_bundled_exe
 from utils.paths import get_app_data_dir, EXE_EXT
 from utils.services import ensure_daemon_running
+
+# localIP values land inside TOML quoted strings — restrict charset so a
+# synced (or hand-edited) config can't break frpc parsing or inject keys.
+_LOCAL_HOST_RE = re.compile(r'[a-zA-Z0-9.\-_:\[\]]+')
 
 
 class TunnelManager:
@@ -35,6 +41,15 @@ class TunnelManager:
     ADMIN_PORT_BASE = 7400
     DAEMON_RESTART_BACKOFF_S = 10
     LOCAL_HEALTH_INTERVAL_S = 15
+    # 'auto' transport tries each protocol in order when proxies never get
+    # past 'new' — QUIC dies on networks that block UDP, TCP on odd DPI.
+    TRANSPORT_CHAIN = ('quic', 'tcp', 'websocket')
+    # frpc's own dial/login timeout is ~10-20s — 30s is safely past it
+    # while keeping the worst-case amber window (3 transports) ~90s.
+    TRANSPORT_FALLBACK_AFTER_S = 30
+    # But if the frps port itself doesn't accept TCP, nothing frpc
+    # dials can work — after a short grace, probe it and fail fast.
+    FAST_DEAD_AFTER_S = 5
 
     def __init__(self, controller, frp_config_dir: str = None,
                  ensure_daemon=None, frpc_command: list = None,
@@ -50,11 +65,22 @@ class TunnelManager:
         self.route_health = {}                # { tunnel_id: {'ok','code','latency_ms','detail'} }
         self.tunnel_stats = {}                # { tunnel_id: {'drops': int, 'last_drop': ts} }
         self._prev_statuses = {}              # { tunnel_id: last status } for drop/reconnect notifications
+        self._starting_since = {}             # { tunnel_id: timestamp } transitional-state watchdog
         self._admin_ports = {}                # { server_id: port }
         self._admin_port_used = set()
+        self._admin_creds = {}                # { server_id: frpc admin API password }
+        self._transport_step = {}             # { server_id: index into TRANSPORT_CHAIN } auto mode
+        self._transport_dead_since = {}       # { server_id: timestamp all proxies went 'new' }
+        self._transport_restart = set()       # server_ids needing frpc restart (not reload)
+        self._transport_dead_final = set()    # chain exhausted — server unreachable on all transports
+        self._unreachable_reason = {}         # { server_id: diagnostic } for dead_final servers
+        self._respawning = {}                 # { server_id: ts } frpc stop->respawn window
+        self._api_down_since = {}             # { server_id: ts } first observed api-down
+        self._port_dead = {}                  # { server_id: bool } last frps-port probe result
         self._last_service_attempt = {}       # { '_daemon': timestamp } service-start backoff
         self._lock = threading.Lock()
         self._reconcile_lock = threading.Lock() # Serializes daemon/config reconciliation
+        self._monitor_stop = threading.Event() # Lets the monitor exit promptly on shutdown
 
         self.frpc_command = frpc_command or [self._resolve_frpc_path()]
         self.frp_config_dir = frp_config_dir or os.path.join(get_app_data_dir(), 'frp')
@@ -93,18 +119,56 @@ class TunnelManager:
 
     def _alloc_admin_port(self, server_id: str) -> int:
         port = self._admin_ports.get(server_id)
-        if port:
+        if port and (self._admin_port_free(port)
+                     or self._admin_port_is_ours(server_id, port)):
             return port
+        # Stored port is held by a foreign frpc (stale orphan with old
+        # creds) — asking it to stop is rejected, and a new frpc spawned on
+        # the same port can never bind its admin API. Move to a free port;
+        # the GUI polls whatever the current toml records, so the orphan
+        # simply stops mattering.
+        if port:
+            logging.warning(
+                f"frpc admin port {port} for {server_id} is held by a "
+                f"foreign process; allocating a fresh port.")
         port = self.ADMIN_PORT_BASE
-        while port in self._admin_port_used:
+        while port in self._admin_port_used or not self._admin_port_free(port):
             port += 1
         self._admin_ports[server_id] = port
         self._admin_port_used.add(port)
         return port
 
-    def _admin_port_from_toml(self, toml_path: str) -> int | None:
-        """Reads the [webServer] port back out of an existing frpc.toml so
-        admin ports stay stable across app restarts (needed for adoption)."""
+    @staticmethod
+    def _admin_port_free(port: int) -> bool:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(('127.0.0.1', port))
+                return True
+            except OSError:
+                return False
+
+    def _admin_port_is_ours(self, server_id: str, port: int) -> bool:
+        """The listener on `port` answers /api/status with this server's
+        admin password — i.e. it's our frpc, not a stale orphan."""
+        password = self._admin_creds.get(server_id)
+        try:
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+            headers = {}
+            if password:
+                import base64
+                headers['Authorization'] = 'Basic ' + base64.b64encode(
+                    f'nerazim:{password}'.encode()).decode()
+            conn.request('GET', '/api/status', headers=headers)
+            ours = conn.getresponse().status == 200
+            conn.close()
+            return ours
+        except OSError:
+            return False
+
+    def _webserver_config_from_toml(self, toml_path: str) -> tuple[int | None, str | None]:
+        """Reads [webServer] port + password back out of an existing frpc.toml
+        so admin settings stay stable across app restarts (needed for adoption)."""
+        port = password = None
         try:
             in_webserver = False
             with open(toml_path, 'r', encoding='utf-8') as f:
@@ -113,22 +177,30 @@ class TunnelManager:
                     if line.startswith('['):
                         in_webserver = (line == '[webServer]')
                         continue
-                    if in_webserver and line.startswith('port'):
-                        return int(line.split('=', 1)[1].strip())
+                    if not in_webserver:
+                        continue
+                    key, _, value = line.partition('=')
+                    key, value = key.strip(), value.strip().strip('"')
+                    if key == 'port':
+                        port = int(value)
+                    elif key == 'password':
+                        password = value
         except (OSError, ValueError):
             pass
-        return None
+        return port, password
 
     def _recover_state(self):
         """Rebuilds admin-port map and desired-tunnel set from files on disk,
         so a relaunched GUI reflects tunnels the daemon is already running."""
         for toml_path in glob.glob(os.path.join(self.frp_config_dir, 'frpc_*.toml')):
             server_id = os.path.basename(toml_path)[len('frpc_'):-len('.toml')]
-            port = self._admin_port_from_toml(toml_path)
+            port, password = self._webserver_config_from_toml(toml_path)
             if server_id and port:
                 self._admin_ports[server_id] = port
                 self._admin_port_used.add(port)
                 self.frp_daemons[server_id] = {'admin_port': port, 'api_up': False}
+            if server_id and password:
+                self._admin_creds[server_id] = password
         try:
             with open(self._desired_state_path(), 'r', encoding='utf-8') as f:
                 for tid in json.load(f).get('tunnels', []):
@@ -140,8 +212,11 @@ class TunnelManager:
 
     def _write_desired_state(self):
         try:
-            with open(self._desired_state_path(), 'w', encoding='utf-8') as f:
+            path = self._desired_state_path()
+            tmp_path = path + '.tmp'
+            with open(tmp_path, 'w', encoding='utf-8') as f:
                 json.dump({'tunnels': sorted(self.desired_tunnels)}, f)
+            os.replace(tmp_path, path)
         except OSError as e:
             logging.warning(f"Could not persist desired tunnel state: {e}")
 
@@ -153,10 +228,33 @@ class TunnelManager:
         host = host.strip() or '127.0.0.1'
         if host.lower() == 'localhost':
             host = '127.0.0.1'
+        if not _LOCAL_HOST_RE.fullmatch(host):
+            return None
         try:
-            return host, int(port_str.strip())
+            port = int(port_str.strip())
+            if not (0 < port <= 65535):
+                return None
+            return host, port
         except ValueError:
             return None
+
+    def _admin_password(self, server_id: str) -> str:
+        """Per-server frpc admin password, stable across re-renders."""
+        cred = self._admin_creds.get(server_id)
+        if not cred:
+            cred = secrets.token_urlsafe(18)
+            self._admin_creds[server_id] = cred
+        return cred
+
+    def _resolve_transport(self, server_id: str) -> str:
+        """frpc transport.protocol for a server: the configured value, or the
+        current step of the auto fallback chain."""
+        server = self.controller.get_object_by_id(server_id) or {}
+        mode = str(server.get('transport') or 'auto').strip().lower()
+        if mode in self.TRANSPORT_CHAIN:
+            return mode
+        step = self._transport_step.get(server_id, 0)
+        return self.TRANSPORT_CHAIN[step]
 
     def _build_frpc_config(self, server_id: str, server_ip: str, frp_token: str) -> str:
         """Renders the frpc.toml content for every *desired* tunnel on a server."""
@@ -165,17 +263,25 @@ class TunnelManager:
         lines = [
             f'serverAddr = "{server_ip}"',
             f'serverPort = {self.FRP_SERVER_PORT}',
+            # Keep retrying login in-process instead of crash-looping —
+            # the admin API must stay up so the transport-fallback
+            # watchdog can observe dead transports and advance the chain.
+            'loginFailExit = false',
             '',
             '[auth]',
             f'token = "{frp_token}"',
             '',
             '[transport]',
-            'protocol = "quic"',
+            f'protocol = "{self._resolve_transport(server_id)}"',
             'tls.enable = true',
             '',
             '[webServer]',
             'addr = "127.0.0.1"',
             f'port = {admin_port}',
+            # Basic auth on the local admin API — loopback-only still leaves
+            # the API reachable to any process running as the same user.
+            'user = "nerazim"',
+            f'password = "{self._admin_password(server_id)}"',
             '',
         ]
 
@@ -239,6 +345,9 @@ class TunnelManager:
                 host = (host.strip() or '127.0.0.1')
                 if host.lower() == 'localhost':
                     host = '127.0.0.1'
+                if not _LOCAL_HOST_RE.fullmatch(host):
+                    logging.warning(f"Skipping extra port spec '{spec}': invalid local host '{host}'.")
+                    continue
                 if not re.fullmatch(r'\d+(?:-\d+)?', local_ports.strip()):
                     logging.warning(f"Skipping extra port spec '{spec}': invalid local destination.")
                     continue
@@ -301,8 +410,16 @@ class TunnelManager:
         toml_path = self._toml_path_for(server_id)
         try:
             if self.config_hashes.get(server_id) != digest or not os.path.exists(toml_path):
-                with open(toml_path, 'w', encoding='utf-8', newline='\n') as f:
+                # Atomic write — the daemon may spawn frpc on this file at
+                # any moment; a truncated toml would wedge the respawn.
+                tmp_path = toml_path + '.tmp'
+                with open(tmp_path, 'w', encoding='utf-8', newline='\n') as f:
                     f.write(content)
+                os.replace(tmp_path, toml_path)
+                # Contains the FRP token + admin API password — keep it
+                # readable only by this user (no-op effect on Windows ACLs).
+                try: os.chmod(toml_path, 0o600)
+                except OSError: pass
                 self.config_hashes[server_id] = digest
                 return True, toml_path
             return False, toml_path
@@ -325,6 +442,18 @@ class TunnelManager:
             if port:
                 self._admin_port_used.discard(port)
             self.frp_daemons.pop(server_id, None)
+            self._admin_creds.pop(server_id, None)
+            self._transport_step.pop(server_id, None)
+            self._transport_dead_since.pop(server_id, None)
+            self._transport_restart.discard(server_id)
+            # Terminal/latch state must go too — a re-added server has to
+            # reprobe, not resurrect a stale 'unreachable'.
+            self._transport_dead_final.discard(server_id)
+            self._unreachable_reason.pop(server_id, None)
+            self._api_down_since.pop(server_id, None)
+            self._respawning.pop(server_id, None)
+            self._port_dead.pop(server_id, None)
+            self.daemon_logs.pop(server_id, None)
 
     # ------------------------------------------------------------------
     # Daemon service + reload
@@ -337,7 +466,10 @@ class TunnelManager:
         self._last_service_attempt['_daemon'] = time.time()
         ok = self._ensure_daemon()
         if ok:
-            logging.info("NerazimNet daemon service ensured running.")
+            # Runs every reconcile loop — log a few times then stay quiet.
+            self._daemon_ok_logs = getattr(self, '_daemon_ok_logs', 0) + 1
+            if self._daemon_ok_logs <= 3:
+                logging.debug("NerazimNet daemon service ensured running.")
         else:
             logging.error("Failed to ensure NerazimNet daemon service.")
         return ok
@@ -359,6 +491,148 @@ class TunnelManager:
         except Exception as e:
             logging.error(f"frpc reload error for server {server_id}: {e}")
             return False
+
+    def _stop_frpc(self, server_id: str, toml_path: str) -> bool:
+        """Asks frpc to exit; the daemon respawns it with the new config."""
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+        try:
+            result = subprocess.run(
+                self.frpc_command + ['stop', '-c', toml_path],
+                capture_output=True, text=True, timeout=15,
+                creationflags=creationflags
+            )
+            if result.returncode == 0:
+                logging.info(f"frpc stopped for server {server_id}; daemon will respawn it.")
+                self._respawning[server_id] = time.time()
+                return True
+            logging.error(f"frpc stop failed for server {server_id}: {result.stderr.strip() or result.stdout.strip()}")
+            return False
+        except Exception as e:
+            logging.error(f"frpc stop error for server {server_id}: {e}")
+            return False
+
+    @staticmethod
+    def _diagnose_unreachable(server: dict) -> str:
+        """All transports timed out on :7000 — distinguish 'VPS down'
+        from 'server up but frps not listening/blocked' by probing the
+        web ports provisioning set up."""
+        ip = server.get('ip_address')
+        if not ip:
+            return 'Server unreachable — check VPS firewall / frps'
+        for port in (443, 80):
+            try:
+                with socket.create_connection((ip, port), timeout=3):
+                    return ('frps not reachable on :7000 — service down, '
+                            'port blocked, or server not provisioned. '
+                            'Right-click the server and choose '
+                            'Provision / Re-run Setup.')
+            except OSError:
+                continue
+        return 'Server unreachable — VPS down or network blocked'
+
+    @staticmethod
+    def _frps_port_reachable(server: dict) -> bool:
+        """Liveness probe: does the frps port accept a TCP connection?
+        If not, nothing frpc dials can work (a provisioned server binds
+        TCP+UDP on the same port) — evidence now, not after a 30s wait."""
+        ip = server.get('ip_address')
+        if not ip:
+            return True  # can't probe — don't fast-fail on missing data
+        try:
+            with socket.create_connection(
+                    (ip, TunnelManager.FRP_SERVER_PORT), timeout=3):
+                return True
+        except OSError:
+            return False
+
+    def _check_transport_health(self, server_id: str, entries: list):
+        """Auto transport fallback: when the admin API is up but every proxy
+        stays in 'new'/'wait start' for a sustained window, the configured
+        protocol can't reach frps (e.g. UDP blocked) — advance the chain."""
+        server = self.controller.get_object_by_id(server_id) or {}
+        # 'Pinned' means a value inside the chain — anything else (unset,
+        # 'auto', or a synced value we don't recognize) behaves as auto,
+        # matching _resolve_transport's fallthrough.
+        mode = str(server.get('transport') or 'auto').strip().lower()
+        if mode in self.TRANSPORT_CHAIN:
+            self._transport_dead_since.pop(server_id, None)
+            return
+        if not entries:
+            # frpc only registers proxies after a successful control
+            # login, so with loginFailExit=false an up-but-empty API while
+            # tunnels are desired IS dead-transport evidence — the login
+            # itself never completed. Only when nothing is expected on
+            # this server does empty status prove nothing.
+            if not self._desired_servers().get(server_id):
+                self._transport_dead_since.pop(server_id, None)
+                self._transport_dead_final.discard(server_id)
+                self._unreachable_reason.pop(server_id, None)
+                self._port_dead.pop(server_id, None)
+                return
+        else:
+            # A status past 'new'/'wait start' means the control
+            # connection reached frps — even 'start error' proves the
+            # transport works.
+            live = any(e.get('status') not in ('new', 'wait start', '', None)
+                       for e in entries)
+            if live:
+                self._transport_dead_since.pop(server_id, None)
+                self._transport_dead_final.discard(server_id)
+                self._unreachable_reason.pop(server_id, None)
+                self._port_dead.pop(server_id, None)
+                return
+        advanced = None
+        with self._lock:
+            since = self._transport_dead_since.setdefault(server_id, time.time())
+            step = self._transport_step.get(server_id, 0)
+            elapsed = time.time() - since
+            dead = elapsed >= self.TRANSPORT_FALLBACK_AFTER_S
+        if not dead and elapsed >= self.FAST_DEAD_AFTER_S:
+            # Port probe outside the lock — a filtered port costs the
+            # full 3s socket timeout.
+            port_dead = not self._frps_port_reachable(server)
+            dead = port_dead
+            with self._lock:
+                self._port_dead[server_id] = port_dead
+        mark_final = False
+        with self._lock:
+            if dead and step < len(self.TRANSPORT_CHAIN) - 1:
+                advanced = (self.TRANSPORT_CHAIN[step],
+                            self.TRANSPORT_CHAIN[step + 1], int(elapsed))
+                self._transport_step[server_id] = step + 1
+                self._transport_dead_since[server_id] = time.time()
+                self._transport_restart.add(server_id)
+            elif dead and server_id not in self._transport_dead_final:
+                # Last transport also timed out — every protocol is
+                # blocked or frps is down. Latch here; the diagnosis
+                # probes ports and must not hold the lock.
+                self._transport_dead_final.add(server_id)
+                mark_final = True
+        if mark_final:
+            reason = self._diagnose_unreachable(server)
+            with self._lock:
+                self._unreachable_reason[server_id] = reason
+            logging.error(
+                f"All FRP transports failed for {server.get('name', server_id)}: "
+                f"{reason}")
+            try:
+                name = server.get('name', server_id)
+                self.controller.after(0, lambda r=reason, n=name:
+                    self.controller.show_notification(
+                        "All transports failed", f"{n}: {r}"))
+            except Exception:
+                pass
+        if advanced:
+            old, new, elapsed_s = advanced
+            msg = (f"FRP transport '{old}' unreachable on server "
+                   f"{server.get('name', server_id)} ({elapsed_s}s); "
+                   f"falling back to '{new}'.")
+            logging.warning(msg)
+            try:
+                self.controller.after(0, lambda: self.controller.show_notification(
+                    "Transport fallback", msg))
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Reconciliation
@@ -431,13 +705,14 @@ class TunnelManager:
                 continue
             wrote_any = True
 
-            # Track the daemon entry (admin port known from config render)
+            # Track the daemon entry (admin port known from config render).
+            # Always re-sync admin_port — _alloc_admin_port may have moved
+            # off a port held by a stale orphan frpc.
             with self._lock:
-                if server_id not in self.frp_daemons:
-                    self.frp_daemons[server_id] = {
-                        'admin_port': self._admin_ports.get(server_id, self.ADMIN_PORT_BASE),
-                        'api_up': False,
-                    }
+                entry = self.frp_daemons.setdefault(
+                    server_id, {'api_up': False})
+                entry['admin_port'] = self._admin_ports.get(
+                    server_id, self.ADMIN_PORT_BASE)
                 if server_id not in self.daemon_logs:
                     self.daemon_logs[server_id] = deque(maxlen=1000)
 
@@ -445,7 +720,17 @@ class TunnelManager:
             if not daemon.get('api_up'):
                 # Daemon service may need a nudge; frpc itself may still be
                 # starting up — ensure_service is cheap and idempotent.
+                # Do NOT discard _transport_restart here: the stop can't
+                # run while the api is down, but the flag must survive so
+                # the switch still happens when the api returns.
                 self._ensure_daemon_started()
+            elif server_id in self._transport_restart:
+                # Transport changes live outside `frpc reload`'s proxy
+                # scope — stop frpc and let the daemon respawn it on the
+                # new protocol. Checked independently of `changed`: the toml
+                # may already have been rewritten on an earlier pass.
+                self._transport_restart.discard(server_id)
+                self._stop_frpc(server_id, toml_path)
             elif changed:
                 # Daemon alive and config changed — hot reload
                 self._reload_daemon(server_id, toml_path)
@@ -465,10 +750,10 @@ class TunnelManager:
                     self._last_health_check = now
                     self._check_route_health()
 
-                time.sleep(5)
+                self._monitor_stop.wait(5)
             except Exception as e:
                 logging.error(f"Error in tunnel monitor thread: {e}", exc_info=True)
-                time.sleep(10)
+                self._monitor_stop.wait(10)
 
     def _poll_proxy_statuses(self):
         """Queries each server's frpc admin API and caches per-tunnel status."""
@@ -477,22 +762,30 @@ class TunnelManager:
         statuses = {}
         for server_id, daemon in daemons.items():
             api_up = False
+            conn = None
             try:
                 # http.client on purpose: requests/urllib honor system and
                 # env proxy settings, which must never apply to loopback.
                 conn = http.client.HTTPConnection(
                     '127.0.0.1', daemon['admin_port'], timeout=2)
-                conn.request('GET', '/api/status')
+                headers = {}
+                password = self._admin_creds.get(server_id)
+                if password:
+                    import base64
+                    token = base64.b64encode(f'nerazim:{password}'.encode()).decode()
+                    headers['Authorization'] = f'Basic {token}'
+                conn.request('GET', '/api/status', headers=headers)
                 resp = conn.getresponse()
                 body = resp.read()
-                conn.close()
                 if resp.status == 200:
                     api_up = True
                     payload = json.loads(body)
+                    server_entries = []
                     for proxy_list in payload.values():
                         if not isinstance(proxy_list, list):
                             continue
                         for entry in proxy_list:
+                            server_entries.append(entry)
                             name = entry.get('name', '')
                             tid = name.split('-x')[0] if '-x' in name else name
                             # Main proxy wins; record extra-proxy errors too
@@ -500,14 +793,66 @@ class TunnelManager:
                                 statuses[tid] = entry
                             elif entry.get('status') != 'running' and entry.get('err'):
                                 statuses.setdefault(f"{tid}::extra_error", entry)
+                    self._check_transport_health(server_id, server_entries)
                 else:
                     logging.debug(f"frpc admin API for {server_id} returned {resp.status}")
             except (OSError, ValueError):
                 # Admin API not up yet (daemon still connecting)
                 pass
+            finally:
+                if conn is not None:
+                    conn.close()
+            probe_dead = False
             with self._lock:
                 if server_id in self.frp_daemons:
                     self.frp_daemons[server_id]['api_up'] = api_up
+                if api_up:
+                    self._respawning.pop(server_id, None)
+                    self._api_down_since.pop(server_id, None)
+                if not api_up:
+                    self._api_down_since.setdefault(server_id, time.time())
+                    api_down_elapsed = (
+                        time.time() - self._api_down_since[server_id])
+                    # API downtime isn't evidence either way — don't let it
+                    # count toward the fallback window. dead_final stays
+                    # latched: once unreachable is proven it must render,
+                    # not get erased by the next api-down poll.
+                    self._transport_dead_since.pop(server_id, None)
+                    # API downtime isn't evidence about the transport — but
+                    # a dead frps port IS: when the control port won't take
+                    # TCP, every remaining transport fails identically.
+                    # Only flag here — the probe runs below, outside the
+                    # lock: _desired_servers() takes self._lock itself
+                    # (deadlock under a plain Lock) and the socket probe
+                    # can block for the full connect timeout.
+                    # Threshold is API_DOWN_FAIL_S, not the fast-dead 5s:
+                    # a respawn/stop window is ~5-15s of api downtime and
+                    # must not re-latch dead_final over a fresh retry's
+                    # connecting ladder. A frpc that never binds still
+                    # converges once the api has been down 40s.
+                    probe_dead = (api_down_elapsed >= self.API_DOWN_FAIL_S
+                                  and server_id not in self._transport_dead_final
+                                  and server_id not in self._transport_restart)
+            if probe_dead:
+                server_obj = (self.controller
+                              .get_object_by_id(server_id)) or {}
+                if (self._desired_servers().get(server_id)
+                        and not self._frps_port_reachable(server_obj)):
+                    reason = self._diagnose_unreachable(server_obj)
+                    with self._lock:
+                        if server_id not in self._transport_dead_final:
+                            self._transport_dead_final.add(server_id)
+                            self._unreachable_reason[server_id] = reason
+                    logging.error(
+                        f"All FRP transports failed for "
+                        f"{server_obj.get('name', server_id)}: {reason}")
+                    try:
+                        name = server_obj.get('name', server_id)
+                        self.controller.after(0, lambda r=reason, n=name:
+                            self.controller.show_notification(
+                                "All transports failed", f"{n}: {r}"))
+                    except Exception:
+                        pass
         with self._lock:
             self.proxy_statuses = statuses
 
@@ -548,6 +893,19 @@ class TunnelManager:
             for tid in [t for t in self.route_health if t not in seen]:
                 self.route_health.pop(tid, None)
 
+    def _reset_server_attempt(self, server_id):
+        """Clear a server's latched failure/transport state so the next
+        reconcile restarts the fallback chain at step 0. Caller must hold
+        self._lock."""
+        self._transport_dead_final.discard(server_id)
+        self._unreachable_reason.pop(server_id, None)
+        self._transport_dead_since.pop(server_id, None)
+        self._transport_step.pop(server_id, None)
+        self._api_down_since.pop(server_id, None)
+        self._respawning.pop(server_id, None)
+        self._port_dead.pop(server_id, None)
+        self._transport_restart.add(server_id)
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
@@ -557,6 +915,7 @@ class TunnelManager:
         OS-level service and keep running so tunnels persist."""
         logging.info("Stopping tunnel monitor (daemons keep running).")
         self._is_monitoring = False
+        self._monitor_stop.set()
         if self.monitor_thread and self.monitor_thread.is_alive():
             self.monitor_thread.join(timeout=3)
             if self.monitor_thread.is_alive():
@@ -581,9 +940,36 @@ class TunnelManager:
             self.tunnel_error_messages.pop(tunnel_id, None)
 
         if already_desired:
-            msg = f"Tunnel {tunnel_id} is already running."
-            logging.warning(msg)
-            return True, msg
+            # Retry path — the tunnel is desired but hasn't connected
+            # (stuck at 'Starting frpc daemon…' / 'Connecting…'). Reset
+            # backoff + stall tracking and bounce frpc so the daemon
+            # respawns it with a fresh config load.
+            tunnel_config = self.controller.get_object_by_id(tunnel_id)
+            server_id = (tunnel_config or {}).get('server_id')
+            with self._lock:
+                self._starting_since.pop(tunnel_id, None)
+                self._last_service_attempt.pop('_daemon', None)
+                if server_id:
+                    # A dead_final / exhausted server has to restart the
+                    # whole chain at step 0 — otherwise the retry renders
+                    # the same terminal error instantly.
+                    self._reset_server_attempt(server_id)
+            daemon = self.frp_daemons.get(server_id or '', {})
+            if server_id and daemon.get('api_up'):
+                self._stop_frpc(server_id, self._toml_path_for(server_id))
+                with self._lock:
+                    # Stop already ran — drop the flag so a concurrent
+                    # reconcile doesn't issue a second stop into a dead
+                    # admin API.
+                    self._transport_restart.discard(server_id)
+            try:
+                self._reconcile()
+            except Exception as e:
+                logging.error(f"Reconcile failed retrying tunnel {tunnel_id}: {e}")
+            if hasattr(self.controller, 'after'):
+                self.controller.after(0, self.controller.refresh_dashboard)
+            logging.info(f"Retrying already-desired tunnel {tunnel_id}.")
+            return True, "Tunnel start re-requested."
 
         tunnel_config = self.controller.get_object_by_id(tunnel_id)
         if not tunnel_config:
@@ -627,6 +1013,14 @@ class TunnelManager:
             route_label = "Local route" if is_local_route else "Tunnel"
             self.tunnel_logs[tunnel_id].append(
                 f"--- {route_label} '{tunnel_config.get('hostname')}' requested ---\n")
+            server_id = tunnel_config.get('server_id')
+            if server_id and server_id in self._transport_dead_final:
+                # Rejoining a server whose fallback chain already
+                # exhausted — reset so this start re-runs the ladder
+                # instead of rendering the latched terminal state.
+                # Conditional on dead_final: on a healthy server the
+                # running frpc just hot-reloads the new proxy.
+                self._reset_server_attempt(server_id)
 
         logging.info(f"Starting {tunnel_config.get('route_type', 'tunnel')} "
                      f"'{tunnel_config.get('hostname')}' (ID: {tunnel_id})")
@@ -740,18 +1134,91 @@ class TunnelManager:
 
             server_id = tunnel.get('server_id')
             daemon = daemons.get(server_id)
+            if server_id in self._transport_dead_final:
+                msg = (self._unreachable_reason.get(server_id)
+                       or 'Server unreachable — check VPS firewall / frps (port 7000)')
+                statuses[tid] = {'status': 'error', 'message': msg,
+                                 'short': 'Unreachable :7000'}
+                continue
+            if server_id in self._transport_restart:
+                # The chain advanced but the restart hasn't landed yet —
+                # show the restart, not the next transport's name, or the
+                # row reads "tcp → restarting → tcp".
+                statuses[tid] = {'status': 'stopped',
+                                 'message': 'Restarting frpc (transport switch)...',
+                                 'short': 'frpc restarting…'}
+                continue
             if not daemon or not daemon.get('api_up'):
-                statuses[tid] = {'status': 'stopped', 'message': 'Starting frpc daemon...'}
+                # A planned transport restart takes ~5-10s of api downtime;
+                # label it as such instead of the generic startup state.
+                if time.time() - self._respawning.get(server_id, 0) < 30:
+                    statuses[tid] = {'status': 'stopped',
+                                     'message': 'Restarting frpc (transport switch)...',
+                                     'short': 'frpc restarting…'}
+                    continue
+                # Escalate by how long the API has been down — a respawn
+                # should land in seconds; anything longer means frpc is
+                # crash-looping or never spawned, which is an error, not
+                # "starting". setdefault seeds the timer even when the
+                # poll loop never ran for this server (missing daemon
+                # entry) — otherwise every render defaults to now and the
+                # row shows "(0s)" forever.
+                if server_id:
+                    down = time.time() - self._api_down_since.setdefault(
+                        server_id, time.time())
+                else:
+                    down = 0
+                if down >= self.API_DOWN_FAIL_S:
+                    statuses[tid] = {'status': 'error',
+                                     'message': 'frpc daemon not responding — check Debug view',
+                                     'short': 'frpc not responding'}
+                elif down >= self.API_DOWN_WARN_S:
+                    statuses[tid] = {'status': 'stopped',
+                                     'message': f'frpc slow to start — still retrying... ({int(down)}s)',
+                                     'short': f'frpc slow start ({int(down)}s)'}
+                else:
+                    statuses[tid] = {'status': 'stopped',
+                                     'message': f'Starting frpc daemon... ({int(down)}s)',
+                                     'short': f'frpc starting ({int(down)}s)'}
                 continue
 
+            server_obj = self.controller.get_object_by_id(server_id) or {}
+            mode = str(server_obj.get('transport') or 'auto').strip().lower()
+            transport = self._resolve_transport(server_id)
+            if mode in self.TRANSPORT_CHAIN:  # pinned — no chain to show
+                trying = f"Connecting via {transport}..."
+                trying_short = f'{transport}…'
+            else:
+                step = self._transport_step.get(server_id, 0)
+                # Show the fallback countdown — otherwise the row sits on
+                # identical text for the whole probe window and looks dead.
+                # The window is the one the health check will actually use:
+                # 5s fast-dead once the port probe has proven :7000 dead,
+                # otherwise the full 30s fallback window.
+                window = (self.FAST_DEAD_AFTER_S
+                          if self._port_dead.get(server_id)
+                          else self.TRANSPORT_FALLBACK_AFTER_S)
+                since = self._transport_dead_since.get(server_id)
+                rem = (max(0, int(window - (time.time() - since)))
+                       if since else window)
+                trying = (f"Connecting via {transport} "
+                          f"({step + 1} of {len(self.TRANSPORT_CHAIN)}, ~{rem}s)...")
+                trying_short = (f'{transport} ({step + 1}/{len(self.TRANSPORT_CHAIN)},'
+                                f' ~{rem}s)')
             proxy = proxy_statuses.get(tid)
             if proxy is None:
-                statuses[tid] = {'status': 'stopped', 'message': 'Connecting...'}
+                statuses[tid] = {'status': 'stopped', 'message': trying,
+                                 'short': trying_short}
                 continue
 
             proxy_status = (proxy.get('status') or '').lower()
             extra = proxy_statuses.get(f"{tid}::extra_error")
-            if proxy_status == 'check failed':
+            if proxy_status in ('new', 'wait start'):
+                # frpc is up but the control connection hasn't landed —
+                # transitional, not an error.
+                statuses[tid] = {'status': 'stopped', 'message': trying,
+                                 'short': trying_short}
+            elif proxy_status == 'check failed':
                 # frpc's healthCheck: the tunnel link is up but the local
                 # service isn't listening (its remote port is released).
                 local_port = (self._parse_local_dest(tunnel.get('local_destination', '')) or (None, '?'))[1]
@@ -765,7 +1232,8 @@ class TunnelManager:
                     statuses[tid] = {'status': 'edge',
                                      'message': f"Connected ({health['detail']})"}
                     continue
-                parts = []
+                conns = proxy.get('cur_conns')
+                parts = [f"{conns} conn"] if conns is not None else []
                 if health and health.get('latency_ms') is not None:
                     parts.append(f"{health['latency_ms']} ms")
                 drops = stats.get(tid, {}).get('drops', 0)
@@ -779,8 +1247,58 @@ class TunnelManager:
                 err = proxy.get('err') or (extra or {}).get('err') or proxy.get('status', 'Unknown')
                 statuses[tid] = {'status': 'error', 'message': err}
 
+        self._apply_startup_stall(statuses, all_tunnel_configs)
         self._notify_status_transitions(all_tunnel_configs, statuses)
         return statuses
+
+    STARTUP_STALL_S = 45  # transitional "Starting…/Connecting…" may persist this long
+    # frpc's admin API should answer within seconds of a (re)spawn —
+    # 20s of silence means slow/crash-looping, 40s means it's dead.
+    API_DOWN_WARN_S = 20
+    API_DOWN_FAIL_S = 40
+
+    def _apply_startup_stall(self, statuses: dict, tunnel_configs: list = None):
+        """Escalate tunnels stuck in a transitional startup state to
+        'error' so they don't sit at 'Starting frpc daemon...' forever.
+        Tunnels on an auto-transport server are exempt while the chain
+        is still probing — the real failure state ('server unreachable')
+        is set separately once every transport has timed out."""
+        servers_by_tid = {}
+        if tunnel_configs:
+            for t in tunnel_configs:
+                if t.get('type') == 'tunnel':
+                    servers_by_tid[t.get('id')] = t.get('server_id')
+
+        def still_probing(tid):
+            server_id = servers_by_tid.get(tid)
+            if not server_id or server_id in self._transport_dead_final:
+                return False
+            # Probing only progresses while the admin API answers — an
+            # api-down server can't accumulate dead-transport evidence,
+            # so it must not be exempt from the stall watchdog.
+            daemon = self.frp_daemons.get(server_id)
+            if not (daemon and daemon.get('api_up')):
+                return False
+            server = self.controller.get_object_by_id(server_id) or {}
+            mode = str(server.get('transport') or 'auto').strip().lower()
+            return mode not in self.TRANSPORT_CHAIN  # auto chain may still advance
+
+        now = time.time()
+        for tid, info in statuses.items():
+            transitional = (info.get('status') == 'stopped'
+                            and info.get('message') not in (None, 'Stopped'))
+            if transitional:
+                if still_probing(tid):
+                    continue  # transport chain still cycling — not a stall
+                since = self._starting_since.setdefault(tid, now)
+                if now - since > self.STARTUP_STALL_S:
+                    statuses[tid] = {'status': 'error',
+                                     'message': 'Startup stalled — view logs'}
+            else:
+                self._starting_since.pop(tid, None)
+        # Drop trackers for tunnels no longer reported.
+        for tid in set(self._starting_since) - set(statuses):
+            self._starting_since.pop(tid, None)
 
     def _notify_status_transitions(self, tunnel_configs, statuses: dict):
         """Fires a desktop notification when a tunnel drops or reconnects.
@@ -811,6 +1329,17 @@ class TunnelManager:
                 notify_fn(title, message)
             except Exception as e:
                 logging.debug(f"Notification callback failed: {e}")
+
+    def drop_tunnel_state(self, tunnel_id: str):
+        """Forget all per-tunnel bookkeeping for a deleted tunnel —
+        without this, log deques and status entries accumulate forever."""
+        with self._lock:
+            self.desired_tunnels.discard(tunnel_id)
+            self.tunnel_logs.pop(tunnel_id, None)
+            self._prev_statuses.pop(tunnel_id, None)
+            self.tunnel_error_messages.pop(tunnel_id, None)
+            self.route_health.pop(tunnel_id, None)
+            self.tunnel_stats.pop(tunnel_id, None)
 
     def get_tunnel_log(self, tunnel_id: str) -> str:
         """Returns tunnel-specific events plus the owning server's frpc log."""
