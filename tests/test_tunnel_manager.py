@@ -3,7 +3,11 @@ import json
 import os
 import sys
 import time
-import tomllib
+
+try:
+    import tomllib
+except ImportError:
+    import toml as tomllib
 
 import pytest
 
@@ -257,7 +261,6 @@ class TestNativeHealthCheck:
                          extra_ports='udp:7881:localhost:7881, raw:7882:localhost:7882')}
         manager.desired_tunnels.add('tun1')
         content = manager._build_frpc_config('srv1', '10.0.0.1', 'tok')
-        import tomllib
         proxies = tomllib.loads(content)['proxies']
         by_name = {p['name']: p for p in proxies}
         assert 'healthCheck' in by_name['tun1']
