@@ -320,6 +320,7 @@ class ServerProvisioner:
             "/usr/bin/cp /tmp/nerazimnet-* /etc/nginx/sites-available/*",
             "/usr/bin/cp /tmp/nerazimnet-* /etc/nginx/streams-available/*",
             "/usr/bin/cp /tmp/nerazimnet-* /etc/nginx/nerazimnet-managed.list",
+            "/usr/bin/cp /tmp/nerazimnet-* /etc/nginx/htpasswd-*",
             "/usr/bin/ln -sfn /etc/nginx/sites-available/* /etc/nginx/sites-enabled/",
             "/usr/bin/ln -sfn /etc/nginx/streams-available/* /etc/nginx/streams-enabled/",
             "/usr/bin/rm -f /etc/nginx/sites-available/*",
@@ -329,9 +330,10 @@ class ServerProvisioner:
             "/usr/bin/chmod 644 /etc/nginx/sites-available/*",
             "/usr/bin/chmod 644 /etc/nginx/streams-available/*",
             "/usr/bin/chmod 644 /etc/nginx/nerazimnet-managed.list",
+            "/usr/bin/chmod 644 /etc/nginx/htpasswd-*",
+            "/usr/bin/rm -f /etc/nginx/htpasswd-*",
             "/usr/bin/mkdir -p /etc/nginx/streams-available /etc/nginx/streams-enabled",
             "/bin/mkdir -p /etc/nginx/streams-available /etc/nginx/streams-enabled",
-            "/usr/bin/rm -f /etc/nginx/htpasswd-*",  # Stale basic-auth files
         ]
         sudo_line = f"{self.admin_user} ALL=(ALL) NOPASSWD: {', '.join(allowed_commands)}"
 
@@ -766,7 +768,8 @@ class ServerProvisioner:
                 http_ports.append(int(remote))
         return http_ports, stream_ports
 
-    def _conf_name(self, hostname: str) -> str:
+    @staticmethod
+    def _conf_name(hostname: str) -> str:
         """Filesystem-safe config name — a literal '*' in a remote path would
         glob-expand inside sudo'd shell commands."""
         return hostname.replace('*.', 'wildcard.')
@@ -775,6 +778,17 @@ class ServerProvisioner:
         """Returns the certbot lineage name whose cert covers '*.example.com',
         or None. Wildcard certs need DNS-01 — certbot --nginx can't get them,
         so we only consume a cert that already exists on the VPS."""
+        # Preferred path: the root-owned wrapper (NOPASSWD sudo can list
+        # certbot lineages through it). Hostname is regex-validated upstream;
+        # single-quote anyway — a literal '*' would glob-expand otherwise.
+        result = c.sudo(
+            f"{self.CERTBOT_WRAPPER_PATH} cert-name '{hostname}'",
+            warn=True, hide=True)
+        if result.ok and (result.stdout or '').strip():
+            return result.stdout.strip().splitlines()[0].strip()
+
+        # Fallback for sessions with unrestricted sudo (password auth during
+        # provisioning, or manually-managed servers without the wrapper).
         result = c.sudo('certbot certificates 2>/dev/null', warn=True, hide=True)
         if not result.ok:
             return None
@@ -885,10 +899,11 @@ class ServerProvisioner:
         remote_port = str(tunnel.get('remote_port', '')).strip()
         is_wildcard = hostname.startswith('*.')
 
-        hostname_ok = (self._HOSTNAME_RE.fullmatch(hostname[2:])
-                       if is_wildcard
-                       else self._HOSTNAME_RE.fullmatch(hostname or ''))
-        if not hostname_ok:
+        if is_wildcard:
+            valid = re.fullmatch(r'\*\.[a-zA-Z0-9.-]+', hostname or '')
+        else:
+            valid = self._HOSTNAME_RE.fullmatch(hostname or '')
+        if not valid:
             self._log(f"❌ Skipping tunnel with invalid hostname '{hostname}'.")
             return False
         if not remote_port.isdigit() or not (0 < int(remote_port) <= 65535):
@@ -942,9 +957,10 @@ class ServerProvisioner:
                 self._log(f"⚠️ Could not write rate-limit zone ({e}); "
                           "syncing without it.")
 
-        # Stage 1: ensure certificate exists before referencing it in the final config.
-        # Wildcards can't use HTTP-01: reuse an existing wildcard cert if one
-        # covers the hostname, else fall back to a plain-HTTP site.
+        # Stage 1: ensure certificate exists before referencing it in the
+        # final config. Wildcards can't use HTTP-01: reuse an existing
+        # wildcard cert if one covers the hostname, else fall back to a
+        # plain-HTTP site.
         ssl_enabled = True
         cert_name = hostname
         if is_wildcard:
@@ -961,8 +977,7 @@ class ServerProvisioner:
         elif not self._ensure_certificate(c, hostname):
             return False
 
-        # Stage 1b: edge access controls — htpasswd file for basic auth
-        # (allowed_ips was already parsed + warned on above).
+        # Stage 1b: edge access controls — htpasswd file when basic auth is set
         auth_file = self._sync_access_files(c, tunnel, conf_name)
 
         max_body = (tunnel.get('max_upload_size') or '').strip().lower()
@@ -970,7 +985,7 @@ class ServerProvisioner:
             self._log(f"⚠️ Invalid max upload size '{max_body}' — using Nginx default.")
             max_body = ''
 
-        proxy_timeout = (str(tunnel.get('proxy_timeout') or '')).strip()
+        proxy_timeout = str(tunnel.get('proxy_timeout') or '').strip()
         if proxy_timeout and not (proxy_timeout.isdigit() and 1 <= int(proxy_timeout) <= 86400):
             self._log(f"⚠️ Invalid proxy timeout '{proxy_timeout}' — using Nginx default.")
             proxy_timeout = ''
@@ -983,14 +998,14 @@ class ServerProvisioner:
                 remote_port=int(remote_port),
                 http_extra_ports=http_ports,
                 server_ip=server_ip,
+                allowed_ips=allowed_ips,
+                rate_zone=rate_zone if zone_ok else '',
+                ipv6=ipv6,
                 ssl_enabled=ssl_enabled,
                 cert_name=cert_name,
                 max_body_size=max_body,
                 proxy_timeout=proxy_timeout,
-                allowed_ips=allowed_ips,
                 auth_file=auth_file,
-                rate_zone=rate_zone if zone_ok else '',
-                ipv6=ipv6,
             )
             site_path = f"/etc/nginx/sites-available/{conf_name}"
             self._upload_config(c, content, site_path)
@@ -1055,14 +1070,10 @@ class ServerProvisioner:
                 c.sudo(f'rm -f /etc/nginx/sites-enabled/{hostname}', warn=True, hide=True)
                 c.sudo(f'rm -f /etc/nginx/streams-available/{hostname}', warn=True, hide=True)
                 c.sudo(f'rm -f /etc/nginx/streams-enabled/{hostname}', warn=True, hide=True)
+                zone = self._rate_zone_name(hostname)
+                c.sudo(f'rm -f /etc/nginx/sites-available/{zone}', warn=True, hide=True)
+                c.sudo(f'rm -f /etc/nginx/sites-enabled/{zone}', warn=True, hide=True)
                 c.sudo(f'rm -f /etc/nginx/htpasswd-{hostname}', warn=True, hide=True)
-                # Rate-limit zone names derive from the hostname at sync time;
-                # for wildcard entries the manifest holds the sanitized
-                # conf_name, so clear both naming variants.
-                for host_variant in {hostname, hostname.replace('wildcard.', '*.', 1)}:
-                    zone = self._rate_zone_name(host_variant)
-                    c.sudo(f'rm -f /etc/nginx/sites-available/{zone}', warn=True, hide=True)
-                    c.sudo(f'rm -f /etc/nginx/sites-enabled/{zone}', warn=True, hide=True)
 
             manifest = "".join(f"{h}\n" for h in sorted(current_hostnames))
             self._upload_config(c, manifest, self.MANIFEST_PATH)

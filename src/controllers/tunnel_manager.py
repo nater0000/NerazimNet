@@ -379,6 +379,16 @@ class TunnelManager:
                         f'remotePort = "{remote_ports}"',
                         '',
                     ]
+                    if scheme != 'udp':
+                        # UDP proxies can't TCP-healthcheck; raw/tcp can.
+                        lines += [
+                            '[proxies.healthCheck]',
+                            'type = "tcp"',
+                            'intervalSeconds = 5',
+                            'timeoutSeconds = 2',
+                            'maxFailed = 2',
+                            '',
+                        ]
                     continue
 
                 lines += [
@@ -870,7 +880,7 @@ class TunnelManager:
         for tunnel_id in desired:
             tunnel = self.controller.get_object_by_id(tunnel_id)
             hostname = (tunnel or {}).get('hostname') or ''
-            if not tunnel or hostname.startswith('*.'):
+            if not tunnel or not hostname or hostname.startswith('*.'):
                 # No resolvable endpoint for wildcard ingress — its local
                 # service health is still covered by frpc's healthCheck.
                 continue
@@ -1232,8 +1242,10 @@ class TunnelManager:
                     statuses[tid] = {'status': 'edge',
                                      'message': f"Connected ({health['detail']})"}
                     continue
+                parts = []
                 conns = proxy.get('cur_conns')
-                parts = [f"{conns} conn"] if conns is not None else []
+                if conns is not None:
+                    parts.append(f"{conns} conn")
                 if health and health.get('latency_ms') is not None:
                     parts.append(f"{health['latency_ms']} ms")
                 drops = stats.get(tid, {}).get('drops', 0)

@@ -26,7 +26,7 @@ _DARK = {
     "success": "#2E7D32", "danger": "#D32F2F", "info": "#4a90a4",
     "secondary": "#4a5560", "warning": "#D9A70C",
     "status_ok": "#7CDBA7", "status_warn": "#FFC107",
-    "status_err": "#FF8A80", "status_edge": "#FF9E5E",
+    "status_err": "#FF8A80", "status_edge": "#FF9E57",
     "border": "#3a3a3a", "selectfg": "#FFFFFF",
 }
 
@@ -37,7 +37,7 @@ _LIGHT = {
     "success": "#1E7B34", "danger": "#B9312C", "info": "#1f7f96",
     "secondary": "#5c6b74", "warning": "#9a6a00",
     "status_ok": "#1E7B34", "status_warn": "#8a6200",
-    "status_err": "#C62828", "status_edge": "#E65100",
+    "status_err": "#C62828", "status_edge": "#B04A00",
     "border": "#c9d1d4", "selectfg": "#FFFFFF",
 }
 
@@ -508,20 +508,38 @@ class PlaceholderEntry(ttk.Entry):
         self.bind("<FocusOut>", self._ph_show)
         self._ph_show()
 
+    def set_placeholder(self, placeholder: str):
+        """Swaps the hint text (route-type switches re-purpose fields)."""
+        was_on = self._ph_on
+        if was_on:
+            self._ph_clear()
+        self._ph = placeholder
+        if was_on:
+            self._ph_show()
+
     def _ph_show(self, _e=None):
         if (self._ph_on or not self._ph or super().get()
                 or self.focus_get() is self
                 or str(self.cget("state")) != "normal"):
             return
         self._ph_on = True
+        # 'show' would mask the hint itself — unmask while it's painted.
+        masked = str(self.cget("show") or "")
+        if masked:
+            self.configure(show="")
         self.configure(foreground=palette()["fg_dim"])
         super().insert(0, self._ph)
+        self._ph_masked = masked
 
     def _ph_clear(self, _e=None):
         if self._ph_on:
             self._ph_on = False
             super().delete(0, "end")
             self.configure(foreground=self._normal_fg or "")
+            masked = getattr(self, "_ph_masked", "")
+            if masked:
+                self._ph_masked = ""
+                self.configure(show=masked)
 
     def get(self):
         return "" if self._ph_on else super().get()

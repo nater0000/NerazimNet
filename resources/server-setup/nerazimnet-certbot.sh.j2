@@ -13,6 +13,18 @@ case "$cmd" in
     [[ "$host" =~ ^[a-zA-Z0-9.-]+$ ]] || exit 2
     certbot certificates 2>/dev/null | grep -qF "/etc/letsencrypt/live/$host/fullchain.pem"
     ;;
+  cert-name)
+    # Prints the certbot lineage name whose cert covers <hostname> —
+    # used for '*.example.com' wildcards, where the lineage name differs
+    # from the hostname. Prints nothing when no cert covers it.
+    host="${2:-}"
+    [[ "$host" =~ ^\*\.[a-zA-Z0-9.-]+$ || "$host" =~ ^[a-zA-Z0-9.-]+$ ]] || exit 2
+    certbot certificates 2>/dev/null | awk -v want="$host" '
+      /^[[:space:]]*Certificate Name:/ { name = $NF }
+      /^[[:space:]]*Domains:/ {
+        for (i = 2; i <= NF; i++) if ($i == want) { print name; exit }
+      }'
+    ;;
   obtain)
     host="${2:-}"
     email="${3:-}"
@@ -22,7 +34,7 @@ case "$cmd" in
         -m "$email" --keep-until-expiring
     ;;
   *)
-    echo "usage: nerazimnet-certbot has-cert <hostname> | obtain <hostname> <email>" >&2
+    echo "usage: nerazimnet-certbot has-cert <hostname> | cert-name <hostname> | obtain <hostname> <email>" >&2
     exit 2
     ;;
 esac

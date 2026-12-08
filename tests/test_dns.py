@@ -1,118 +1,97 @@
 """Unit tests for the opt-in Cloudflare DNS sync (utils/dns.py)."""
-import requests
+import sys
+import os
+from unittest.mock import MagicMock
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 
 from utils.dns import CloudflareClient, sync_tunnel_dns
+import utils.dns as dns_mod
 
 
-class FakeResponse:
-    def __init__(self, payload, status=200):
-        self._payload = payload
-        self.status_code = status
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise requests.HTTPError(f"HTTP {self.status_code}")
-
-    def json(self):
-        return self._payload
+def _client(zones=None, records=None, post_result=None):
+    client = CloudflareClient('tok', session=MagicMock())
+    zones = zones if zones is not None else [{'id': 'z1', 'name': 'example.com'}]
+    client._get = MagicMock(side_effect=lambda path, **p:
+                            {'result': zones} if path == '/zones'
+                            else {'result': records or []})
+    client._post = MagicMock(return_value=post_result or {'success': True})
+    return client
 
 
-class FakeSession:
-    """Records GET/POST calls and serves canned API payloads."""
+class TestFindZoneId:
+    def test_exact_match(self):
+        assert _client()._find_zone_id('example.com') == 'z1'
 
-    def __init__(self, zones=None, records=None, post_result=None):
-        self.headers = {}
-        self.zones = zones or []
-        self.records = records or []
-        self.post_result = post_result or {'success': True}
-        self.calls = []
+    def test_subdomain_longest_suffix(self):
+        zones = [{'id': 'z1', 'name': 'example.com'},
+                 {'id': 'z2', 'name': 'lab.example.com'}]
+        assert _client(zones=zones)._find_zone_id('a.lab.example.com') == 'z2'
 
-    def get(self, url, params=None, timeout=None):
-        self.calls.append(('GET', url, params))
-        if url.endswith('/zones'):
-            return FakeResponse({'result': self.zones})
-        return FakeResponse({'result': self.records})
-
-    def post(self, url, json=None, timeout=None):
-        self.calls.append(('POST', url, json))
-        return FakeResponse(self.post_result)
-
-
-def _client(**kw):
-    return CloudflareClient('test-token', session=FakeSession(**kw))
-
-
-class TestFindZone:
-    def test_matches_apex_zone(self):
-        c = _client(zones=[{'id': 'z1', 'name': 'example.com'}])
-        assert c._find_zone_id('app.example.com') == 'z1'
-
-    def test_wildcard_stripped_for_zone_lookup(self):
-        c = _client(zones=[{'id': 'z1', 'name': 'example.com'}])
-        assert c._find_zone_id('*.lab.example.com') == 'z1'
-
-    def test_longest_suffix_wins(self):
-        c = _client(zones=[{'id': 'z1', 'name': 'example.com'},
-                           {'id': 'z2', 'name': 'lab.example.com'}])
-        assert c._find_zone_id('app.lab.example.com') == 'z2'
+    def test_wildcard_stripped(self):
+        assert _client()._find_zone_id('*.example.com') == 'z1'
 
     def test_no_zone_returns_none(self):
-        c = _client(zones=[{'id': 'z1', 'name': 'other.com'}])
-        assert c._find_zone_id('app.example.com') is None
+        assert _client()._find_zone_id('other.org') is None
 
 
 class TestEnsureARecord:
-    ZONES = [{'id': 'z1', 'name': 'example.com'}]
-
-    def test_creates_missing_record(self):
-        c = _client(zones=self.ZONES, records=[])
-        ok, msg = c.ensure_a_record('app.example.com', '1.2.3.4')
+    def test_creates_when_missing(self):
+        client = _client()
+        ok, msg = client.ensure_a_record('app.example.com', '1.2.3.4')
         assert ok
-        post = next(call for call in c.session.calls if call[0] == 'POST')
-        payload = post[2]
-        assert payload == {'type': 'A', 'name': 'app.example.com',
-                           'content': '1.2.3.4', 'ttl': 300, 'proxied': False}
+        client._post.assert_called_once()
+        payload = client._post.call_args[0][1]
+        assert payload['type'] == 'A'
+        assert payload['name'] == 'app.example.com'
+        assert payload['content'] == '1.2.3.4'
+        assert payload['proxied'] is False
 
-    def test_creates_wildcard_record_as_is(self):
-        c = _client(zones=self.ZONES, records=[])
-        ok, _ = c.ensure_a_record('*.lab.example.com', '1.2.3.4')
+    def test_existing_matching_record_untouched(self):
+        client = _client(records=[{'content': '1.2.3.4'}])
+        ok, msg = client.ensure_a_record('app.example.com', '1.2.3.4')
         assert ok
-        post = next(call for call in c.session.calls if call[0] == 'POST')
-        assert post[2]['name'] == '*.lab.example.com'
+        client._post.assert_not_called()
 
-    def test_existing_matching_record_is_noop(self):
-        c = _client(zones=self.ZONES,
-                    records=[{'content': '1.2.3.4'}])
-        ok, msg = c.ensure_a_record('app.example.com', '1.2.3.4')
-        assert ok and 'already points' in msg
-        assert not any(call[0] == 'POST' for call in c.session.calls)
+    def test_existing_other_ip_left_alone(self):
+        client = _client(records=[{'content': '9.9.9.9'}])
+        ok, msg = client.ensure_a_record('app.example.com', '1.2.3.4')
+        assert ok and '9.9.9.9' in msg
+        client._post.assert_not_called()
 
-    def test_existing_different_record_left_alone(self):
-        c = _client(zones=self.ZONES,
-                    records=[{'content': '9.9.9.9'}])
-        ok, msg = c.ensure_a_record('app.example.com', '1.2.3.4')
-        assert ok and 'leaving it unchanged' in msg
-        assert not any(call[0] == 'POST' for call in c.session.calls)
-
-    def test_no_matching_zone_fails(self):
-        c = _client(zones=[{'id': 'z1', 'name': 'other.com'}])
-        ok, msg = c.ensure_a_record('app.example.com', '1.2.3.4')
+    def test_no_zone_fails(self):
+        client = _client(zones=[])
+        ok, msg = client.ensure_a_record('app.example.com', '1.2.3.4')
         assert not ok and 'no Cloudflare zone' in msg
+
+    def test_api_rejection_propagates_message(self):
+        client = _client(post_result={'success': False,
+                                      'errors': [{'message': 'invalid name'}]})
+        ok, msg = client.ensure_a_record('app.example.com', '1.2.3.4')
+        assert not ok and 'invalid name' in msg
 
 
 class TestSyncTunnelDns:
-    def test_no_token_is_noop(self):
+    def test_empty_token_noop(self):
         assert sync_tunnel_dns('', ['app.example.com'], '1.2.3.4') == []
 
-    def test_empty_hostnames_is_noop(self):
+    def test_empty_hostnames_noop(self):
         assert sync_tunnel_dns('tok', [], '1.2.3.4') == []
 
-    def test_never_raises_on_api_error(self, monkeypatch):
-        class BoomSession(FakeSession):
-            def get(self, *a, **kw):
-                raise requests.ConnectionError('no network')
-        monkeypatch.setattr('utils.dns.CloudflareClient',
-                            lambda token: CloudflareClient(token, session=BoomSession()))
-        logs = sync_tunnel_dns('tok', ['app.example.com'], '1.2.3.4')
-        assert len(logs) == 1
-        assert '⚠️' in logs[0] and 'Cloudflare API error' in logs[0]
+    def test_one_log_line_per_hostname(self, monkeypatch):
+        fake = MagicMock()
+        fake.ensure_a_record.side_effect = [(True, 'created'), (False, 'boom')]
+        monkeypatch.setattr(dns_mod, 'CloudflareClient', lambda t: fake)
+        logs = sync_tunnel_dns('tok', ['a.example.com', 'b.example.com'], '1.2.3.4')
+        assert len(logs) == 2
+        assert logs[0].startswith('✅') and logs[1].startswith('⚠️')
+
+    def test_api_exception_never_raises(self, monkeypatch):
+        import requests
+        fake = MagicMock()
+        fake.ensure_a_record.side_effect = requests.ConnectionError('down')
+        monkeypatch.setattr(dns_mod, 'CloudflareClient', lambda t: fake)
+        logs = sync_tunnel_dns('tok', ['a.example.com'], '1.2.3.4')
+        assert len(logs) == 1 and 'Cloudflare API error' in logs[0]

@@ -153,11 +153,11 @@ Click "Add Tunnel". Fill in the details for your local service.
 * **Client Device:** (Tunnel type only) Select "(This Device)".
 * **Local Destination:** (Tunnel type only) Your local service (e.g., 127.0.0.1:8080).
 * **Extra Service Ports:** Optional comma-separated `[scheme:]remote:local` pairs for additional ports (e.g., `7880:localhost:7880, raw:7881:localhost:7881`). `raw:`/`tcp:`/`udp:` ports are forwarded at layer 4 via Nginx stream; the rest get HTTPS server blocks. Layer-4 schemes also accept **port ranges** for services like LiveKit/WebRTC (e.g., `udp:50000-50020:localhost:50000-50020`) — remote and local ranges must be equal length.
+* **Allowed IPs:** Optional comma-separated client IP/CIDR allow list (e.g., `203.0.113.7, 10.0.0.0/8`). Enforced by Nginx on the VPS — denied clients never reach your service. Applies to the hostname's HTTPS routes *and* its layer-4 stream ports. Empty = allow everyone.
+* **Rate Limit:** Optional per-client request cap, e.g. `10r/s` or `100r/m` (a bare number means requests/second). Enforced by Nginx with a burst allowance of 20; over-limit clients get HTTP 429. Empty = unlimited.
 * **Max Upload Size:** Optional `client_max_body_size` override (10 MB / 100 MB / 1 GB / Unlimited). Nginx's default 1 MB limit otherwise rejects larger uploads with `413`.
 * **Proxy Timeout:** Optional `proxy_read_timeout` in seconds for long-running requests such as LLM streams or large exports.
 * **Auth User / Auth Password:** Optional basic-auth gate on the route — Nginx prompts for credentials before proxying (apr1-md5 htpasswd file on the VPS).
-* **Allowed IPs:** Optional comma-separated client IP/CIDR allow list (e.g., `203.0.113.7, 10.0.0.0/8`). Enforced by Nginx on the VPS — denied clients never reach your service. Applies to the hostname's HTTPS routes *and* its layer-4 stream ports. Empty = allow everyone.
-* **Rate Limit:** Optional per-client request cap, e.g. `10r/s` or `100r/m` (a bare number means requests/second). Enforced by Nginx with a burst allowance of 20; over-limit clients get HTTP 429. Empty = unlimited.
 * **Auto-start on this device:** Starts the tunnel automatically when the app launches.
 
 **On Save**, NerazimNet synchronizes the server's Nginx config and requests the SSL certificate over admin SSH (using your automation key — no password needed once provisioned). It also checks that the hostname resolves to the server and warns if DNS doesn't point there yet — the tunnel is still saved so you can fix DNS afterward.
@@ -169,7 +169,7 @@ Click "Add Tunnel". Fill in the details for your local service.
 Step 3: Start Your Tunnel  
 The new tunnel will appear in your dashboard in the "Stopped" state. Click the Start (▶️) button — the shared `frpc` daemon picks it up via hot reload and the status moves through **Connecting** → **Connected**. Once running, the tunnel is owned by the OS-managed background daemon: **closing the app does not stop it**, and it comes back automatically after reboot/login.
 
-Each route shows live health and metrics: end-to-end latency (measured via an HTTPS HEAD through the public hostname), drop count, and local-service state — `✅ Connected (142 ms)`. A **🟡 Connected (local port N not listening)** warning means the tunnel link is up but frpc's health check found nothing accepting connections at the local destination — usually a dev server that isn't running yet (the remote port is released until it comes back). A **� Connected (public route ...)** warning means the tunnel and local service are fine but the public path fails — Nginx 502, DNS, or TLS.
+Each route shows live health and metrics: end-to-end latency (measured via an HTTPS HEAD through the public hostname), drop count, and local-service state — `✔ Connected (142 ms)`. A **◐ Connected (local port N not listening)** warning (amber) means the tunnel link is up but frpc's health check found nothing accepting connections at the local destination — usually a dev server that isn't running yet (the remote port is released until it comes back). A **▲ Connected (public route ...)** warning (orange) means the tunnel and local service are fine but the public path fails — Nginx 502, DNS, or TLS.
 
 <img src="./images/tunnels-01.png" alt="NerazimNet Tunnels View Dashboard" width="300">
 
@@ -223,7 +223,7 @@ Manage your master password, view your recovery key, and configure the **Session
 <img src="./images/start-04.png" alt="NerazimNet Settings - Password Tab" width="300">
 
 Settings -> Appearance  
-Switch between the dark **nerazim** and **nerazim-light** themes, and set **UI Scale** (100%–200%) — the choice is persisted and resizes list text, column headers, buttons, inputs, and dialogs consistently.  
+Switch between the dark **nerazim** and **nerazim-light** themes, and set **UI Scale** (75%–200%) — the choice is stored per-device and resizes list text, column headers, buttons, inputs, and dialogs consistently.  
 
 <img src="./images/start-05.png" alt="NerazimNet Settings - Appearance Tab" width="300">
 
