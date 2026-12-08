@@ -16,11 +16,13 @@ class FakeConnection:
 
     def __init__(self, machine='x86_64', certbot_certificates='',
                  ss_tcp='tcp LISTEN 0 4096 0.0.0.0:7000',
-                 ss_udp='udp UNCONN 0 0 0.0.0.0:7000'):
+                 ss_udp='udp UNCONN 0 0 0.0.0.0:7000',
+                 sites_enabled=None):
         self.machine = machine
         self.certbot_certificates = certbot_certificates
         self.ss_tcp = ss_tcp
         self.ss_udp = ss_udp
+        self.sites_enabled = sites_enabled or {}  # filename -> conf content
         self.commands = []
         self.uploads = {}  # remote_path -> content
 
@@ -34,6 +36,13 @@ class FakeConnection:
             return FakeResult(stdout=self.ss_tcp)
         if 'ss -uln' in cmd:
             return FakeResult(stdout=self.ss_udp)
+        if 'ls -1 /etc/nginx/sites-enabled/' in cmd:
+            return FakeResult(
+                stdout="".join(f"{n}\n" for n in self.sites_enabled))
+        if cmd.startswith('cat '):
+            for fname, content in self.sites_enabled.items():
+                if f"/etc/nginx/sites-enabled/{fname}" in cmd:
+                    return FakeResult(stdout=content)
         return FakeResult()
 
     def sudo(self, cmd, **kwargs):
@@ -175,17 +184,18 @@ class TestNginxSiteTemplate:
 
 class TestParseAllowedIps:
     def test_valid_entries_normalized(self, provisioner):
-        ips = provisioner._parse_allowed_ips('1.2.3.4, 10.0.0.0/8, ::1')
-        assert ips == ['1.2.3.4', '10.0.0.0/8', '::1']
+        valid, rejected = provisioner._parse_allowed_ips('1.2.3.4, 10.0.0.0/8, ::1')
+        assert valid == ['1.2.3.4', '10.0.0.0/8', '::1']
+        assert rejected == []
 
     def test_invalid_entries_skipped(self, provisioner):
-        ips = provisioner._parse_allowed_ips('1.2.3.4, not-an-ip, 999.1.1.1')
-        assert ips == ['1.2.3.4']
-        assert any('not-an-ip' in m for m in provisioner.log_output)
+        valid, rejected = provisioner._parse_allowed_ips('1.2.3.4, not-an-ip, 999.1.1.1')
+        assert valid == ['1.2.3.4']
+        assert rejected == ['not-an-ip', '999.1.1.1']
 
     def test_empty_returns_none(self, provisioner):
-        assert provisioner._parse_allowed_ips('') is None
-        assert provisioner._parse_allowed_ips(' , ') is None
+        assert provisioner._parse_allowed_ips('') == ([], [])
+        assert provisioner._parse_allowed_ips(' , ') == ([], [])
 
 
 class TestWildcardCertDiscovery:
@@ -351,3 +361,41 @@ class TestUploadConfigStaging:
         stage = cp_cmds[0].split()[1]
         assert stage != '/tmp/nerazimnet-x.conf'
         assert stage.startswith('/tmp/nerazimnet-x.conf.')
+
+
+class TestForeignRouteDiscovery:
+    def test_foreign_conf_is_discovered(self, provisioner):
+        conn = FakeConnection(sites_enabled={
+            'app.example.com': ('server { listen 443 ssl; '
+                                'server_name app.example.com; '
+                                'proxy_pass http://127.0.0.1:8443; }'),
+            'voice-1.i.rickey.io': ('server { listen 443 ssl; '
+                                    'server_name voice-1.i.rickey.io; '
+                                    'proxy_pass http://127.0.0.1:9090; }'),
+            'nrz_zone_abc123': 'limit_req_zone $binary_remote_addr zone=x:1m;',
+        })
+        found = provisioner._discover_foreign_routes(
+            conn, {'app.example.com'}, {'app.example.com'})
+        assert len(found) == 1
+        assert found[0]['names'] == ['voice-1.i.rickey.io']
+        assert found[0]['target'] == 'http://127.0.0.1:9090'
+        assert found[0]['file'] == 'voice-1.i.rickey.io'
+        assert found[0]['conflict'] == []
+
+    def test_server_name_collision_is_flagged(self, provisioner):
+        conn = FakeConnection(sites_enabled={
+            'foreign.conf': 'server { server_name app.example.com; }',
+        })
+        found = provisioner._discover_foreign_routes(
+            conn, {'app.example.com'}, {'app.example.com'})
+        assert found[0]['conflict'] == ['app.example.com']
+
+    def test_confs_without_server_name_skipped(self, provisioner):
+        conn = FakeConnection(sites_enabled={
+            'default': 'server { listen 80 default_server; }',
+        })
+        assert provisioner._discover_foreign_routes(conn, set(), set()) == []
+
+    def test_empty_sites_dir(self, provisioner):
+        conn = FakeConnection()
+        assert provisioner._discover_foreign_routes(conn, set(), set()) == []

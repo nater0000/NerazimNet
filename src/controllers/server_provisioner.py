@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import secrets
+import shlex
 import socket
 import time
 import sys
@@ -107,6 +108,10 @@ class ServerProvisioner:
         self.frp_version = frp_version
         self.certbot_email = certbot_email
         self.log_output = []
+        # Nginx site configs found on the VPS that this app didn't write —
+        # populated by sync_server_routes for the dashboard's
+        # "Discovered" section.
+        self.discovered_routes = []
 
         # --- DETERMINE TEMPLATE DIRECTORY PATH ---
         if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
@@ -672,6 +677,20 @@ class ServerProvisioner:
                 if not self._cleanup_stale_configs(c, managed_names):
                     return False, self.log_output
 
+                managed_hostnames = {t['hostname'] for t in tunnels}
+                self.discovered_routes = self._discover_foreign_routes(
+                    c, managed_names, managed_hostnames)
+                if self.discovered_routes:
+                    self._log(f"Discovered {len(self.discovered_routes)} Nginx "
+                              "route(s) not managed by NerazimNet — see the "
+                              "server's 'Discovered' section on the dashboard.")
+                    for d in self.discovered_routes:
+                        if d['conflict']:
+                            self._log(f"⚠️ ROUTE CONFLICT: '{d['file']}' also claims "
+                                      f"server_name '{', '.join(d['conflict'])}' — "
+                                      "another system is competing for this "
+                                      "hostname's traffic.")
+
                 # Final validation + reload
                 self._log("Testing final Nginx configuration...")
                 test_result = c.sudo('/usr/sbin/nginx -t', warn=True, hide=True)
@@ -942,9 +961,9 @@ class ServerProvisioner:
         elif not self._ensure_certificate(c, hostname):
             return False
 
-        # Stage 1b: edge access controls — htpasswd file + validated allowlist
+        # Stage 1b: edge access controls — htpasswd file for basic auth
+        # (allowed_ips was already parsed + warned on above).
         auth_file = self._sync_access_files(c, tunnel, conf_name)
-        allowed_ips = self._parse_allowed_ips(tunnel.get('allowed_ips', ''))
 
         max_body = (tunnel.get('max_upload_size') or '').strip().lower()
         if max_body and not re.fullmatch(r'\d+[kmg]|0', max_body):
@@ -1053,3 +1072,39 @@ class ServerProvisioner:
         except Exception as e:
             self._log(f"❌ Failed to clean up stale configs: {e}")
             return False
+
+    def _discover_foreign_routes(self, c: Connection, managed_names: set,
+                                 managed_hostnames: set) -> list[dict]:
+        """Inventory Nginx sites we did NOT write — other route managers
+        (e.g. NydusNet) sharing this VPS. Read-only; flags entries whose
+        server_name collides with one of our hostnames, since two blocks
+        claiming the same name means last-writer-wins traffic hijacking."""
+        discovered = []
+        try:
+            result = c.run("ls -1 /etc/nginx/sites-enabled/ 2>/dev/null || true",
+                           warn=True, hide=True)
+            filenames = [n.strip() for n in (result.stdout or '').splitlines()
+                         if n.strip()]
+            for fname in filenames:
+                # Skip our own site confs and nrz_* rate-limit zone files.
+                if fname in managed_names or fname.startswith('nrz_'):
+                    continue
+                cat = c.run("cat " + shlex.quote(
+                            f"/etc/nginx/sites-enabled/{fname}") + " 2>/dev/null || true",
+                            warn=True, hide=True)
+                content = cat.stdout or ''
+                names = []
+                for m in re.finditer(r'server_name\s+([^;]+);', content):
+                    names += m.group(1).split()
+                if not names:
+                    continue
+                proxy = re.search(r'proxy_pass\s+(\S+?)\s*;', content)
+                discovered.append({
+                    'names': names,
+                    'target': proxy.group(1) if proxy else '',
+                    'file': fname,
+                    'conflict': sorted(set(names) & managed_hostnames),
+                })
+        except Exception as e:
+            self._log(f"⚠️ Foreign route scan skipped: {e}")
+        return discovered

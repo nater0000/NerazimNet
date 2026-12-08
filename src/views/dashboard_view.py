@@ -752,6 +752,93 @@ class DashboardView(ctk.CTkFrame):
                 self._build_row(tunnel['id'], tunnel, r, row_bg)
                 r += 1
 
+            # Routes found on the VPS during the last route sync that this
+            # app didn't write (other route managers like NydusNet).
+            server = self.controller.get_object_by_id(sid) or {}
+            foreign = server.get('foreign_routes') or []
+            if foreign:
+                fkey = f"{sid}:disc"
+                fband = ctk.CTkFrame(
+                    self._rows_frame, fg_color=tk_color("bg_header"),
+                    corner_radius=4, height=26)
+                fband.grid(row=r, column=0, columnspan=6, sticky="ew",
+                           padx=(16, 2), pady=(2, 2))
+                fband.grid_propagate(False)
+                f_arrow = "▸" if self._collapsed.get(fkey) else "▾"
+                fband_lbl = ctk.CTkLabel(
+                    fband,
+                    text=f"{f_arrow} 🔍 {len(foreign)} discovered route(s) — not managed",
+                    font=self._cell_font, text_color=tk_color("fg_dim"),
+                    anchor="w")
+                fband_lbl.pack(fill="both", expand=True, padx=10)
+                for w in (fband, fband_lbl):
+                    w.bind("<Button-1>", lambda e, k=fkey: self._toggle_group(k))
+                    w.bind("<MouseWheel>", self._on_wheel)
+                    try:
+                        w.configure(cursor="hand2")
+                    except Exception:
+                        pass
+                r += 1
+                if not self._collapsed.get(fkey):
+                    for i, d in enumerate(foreign):
+                        row_bg = pal["bg"] if i % 2 == 0 else stripe
+                        self._build_foreign_row(d, r, row_bg)
+                        r += 1
+
+    def _build_foreign_row(self, d, r, row_bg):
+        """Read-only row for an nginx route discovered on the VPS that
+        NerazimNet didn't write — no start/edit affordances."""
+        conflict = d.get('conflict')
+        color = tk_color("status_edge") if conflict else tk_color("fg_dim")
+        label = ", ".join(d.get('names') or [d.get('file', '?')])
+
+        name_wrap = tk.Frame(self._rows_frame, bg=row_bg,
+                             height=self._row_px(), bd=0, highlightthickness=0)
+        name_wrap.grid(row=r, column=0, sticky="nsew", padx=(26, 0))
+        name_wrap.pack_propagate(False)
+        name = ctk.CTkLabel(
+            name_wrap, text=label,
+            font=self._cell_font, text_color=color,
+            fg_color="transparent", anchor="w")
+        name.pack(side="left", fill="y")
+
+        sep = tk.Frame(self._rows_frame, width=1, bd=0,
+                       highlightthickness=0, bg=palette()["border"])
+        sep.grid(row=r, column=1, sticky="ns")
+
+        status_wrap = tk.Frame(self._rows_frame, bg=row_bg,
+                               height=self._row_px(), bd=0, highlightthickness=0)
+        status_wrap.grid(row=r, column=2, sticky="nsew", padx=(6, 0))
+        status_wrap.pack_propagate(False)
+        pill = ctk.CTkLabel(
+            status_wrap,
+            text="⚠ Competes for hostname" if conflict else "Unmanaged",
+            font=self._cell_font, text_color=color,
+            fg_color="transparent", anchor="w")
+        pill.pack(side="left", fill="y", padx=4)
+
+        route_wrap = tk.Frame(self._rows_frame, bg=row_bg,
+                              height=self._row_px(), bd=0, highlightthickness=0)
+        route_wrap.grid(row=r, column=3, sticky="nsew", padx=(6, 0))
+        route_wrap.pack_propagate(False)
+        target = d.get('target') or '—'
+        route = ctk.CTkLabel(
+            route_wrap, text=f"→ {target} ({d.get('file', '')})",
+            font=self._cell_font, text_color=tk_color("fg_dim"),
+            fg_color="transparent", anchor="w")
+        route.pack(side="left", fill="y")
+
+        tip = (f"Defined in /etc/nginx/sites-enabled/{d.get('file', '')} — "
+               "written by another system, not editable here.")
+        if conflict:
+            tip += " ⚠ Its server_name matches one of your tunnels: nginx " \
+                   "will serve whichever config loads first — last writer wins."
+        for w in (name_wrap, name, status_wrap, pill, route_wrap, route):
+            w.bind("<MouseWheel>", self._on_wheel)
+            w.bind("<Enter>", lambda e, t=tip: self._show_tooltip(e, t))
+            w.bind("<Motion>", self._tooltip_move)
+            w.bind("<Leave>", self._hide_tooltip)
+
     def _toggle_group(self, sid):
         self._collapsed[sid] = not self._collapsed.get(sid, False)
         self.sync_tunnel_list()

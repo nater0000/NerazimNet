@@ -1422,6 +1422,8 @@ class App(ctk.CTk):
                 self.after(0, log_dialog.update_log, logs)
                 self.after(0, log_dialog.complete, success)
                 if success:
+                    server['foreign_routes'] = provisioner.discovered_routes
+                    self.save_object(server['id'], server)
                     logging.info(f"Route sync completed for {server_label}.")
                 else:
                     logging.error(f"Route sync failed for {server_label}.")

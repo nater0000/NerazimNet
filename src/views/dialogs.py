@@ -1045,7 +1045,7 @@ class TunnelDialog(BaseDialog):
     def _on_server_select(self, server_name: str):
         """Re-suggest the remote port for the newly picked server — ports
         are only unique per VPS. Never clobbers user-typed input."""
-        if self.route_type_var.get() != "Tunnel to Device":
+        if self.route_type_var.get() == "Local VPS Service":
             return
         current = self.remote_port_entry.get().strip()
         if current and current != (self._suggested_port or ""):
