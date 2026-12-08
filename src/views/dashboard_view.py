@@ -184,10 +184,10 @@ class DashboardView(ctk.CTkFrame):
             "<Configure>",
             lambda e: self._canvas.configure(
                 scrollregion=self._canvas.bbox("all")))
-        self._canvas.bind(
-            "<Configure>",
-            lambda e: self._canvas.itemconfigure(
-                self._canvas_win, width=e.width))
+        def _on_canvas_resize(e):
+            self._canvas.itemconfigure(self._canvas_win, width=e.width)
+            self._apply_col_widths()
+        self._canvas.bind("<Configure>", _on_canvas_resize)
 
         # Wheel events land on the widget under the pointer and don't
         # propagate — bind each scrollable surface (CTk forbids bind_all).
@@ -326,19 +326,41 @@ class DashboardView(ctk.CTkFrame):
     def _eff_tier(self):
         return 2 if self._tier is None else self._tier
 
-    def _grid_cols(self, frame):
-        """Column spec shared by the header and every row so they align.
-        name(fixed) | sep | status(fixed) | route(elastic) | toggle | menu —
-        grips drag status/route floors; route's weight absorbs slack."""
+    def _resolved_col_widths(self):
+        """Fits the requested column widths into the actual canvas width.
+        The two action columns (44px each) are never negotiable — the
+        elastic route column gives ground first, then status, then name.
+        Without this, Tk clips the rightmost action buttons when the
+        window is narrower than the sum of column minsizes."""
         tier = self._eff_tier()
         caps = self._COL_CAPS[tier]
-        frame.grid_columnconfigure(0, weight=0,
-                                   minsize=self._NAME_W[tier])
+        name_w = self._NAME_W[tier]
+        status_w = min(self._col_w[2], caps[2])
+        route_w = min(self._col_w[3], caps[3])
+        canvas = getattr(self, '_canvas', None)
+        avail = canvas.winfo_width() if canvas is not None else 0
+        if avail > 0:
+            fixed = 88 + 9  # action columns + separator — always full size
+            slack = avail - fixed - name_w - status_w - route_w
+            if slack < 0:
+                route_w = max(40, route_w + slack)
+                slack = avail - fixed - name_w - status_w - route_w
+            if slack < 0:
+                status_w = max(120, status_w + slack)
+                slack = avail - fixed - name_w - status_w - route_w
+            if slack < 0:
+                name_w = max(100, name_w + slack)
+        return name_w, status_w, route_w
+
+    def _grid_cols(self, frame):
+        """Column spec shared by the header and every row so they align.
+        name | sep | status | route(elastic) | toggle | menu — grips drag
+        status/route preferred widths; route's weight absorbs slack."""
+        name_w, status_w, route_w = self._resolved_col_widths()
+        frame.grid_columnconfigure(0, weight=0, minsize=name_w)
         frame.grid_columnconfigure(1, weight=0, minsize=9)   # separator
-        frame.grid_columnconfigure(2, weight=0,
-                                   minsize=min(self._col_w[2], caps[2]))
-        frame.grid_columnconfigure(3, weight=1,
-                                   minsize=min(self._col_w[3], caps[3]))
+        frame.grid_columnconfigure(2, weight=0, minsize=status_w)
+        frame.grid_columnconfigure(3, weight=1, minsize=route_w)
         frame.grid_columnconfigure(4, minsize=44)
         frame.grid_columnconfigure(5, minsize=44)
 
