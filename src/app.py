@@ -1290,13 +1290,16 @@ class App(ctk.CTk):
         the display's real DPI (pixels-per-point), so read it BEFORE we
         pin it to the 96-DPI baseline and snap to a menu step. On a 150%
         Windows display this returns 150 — matching every other app —
-        instead of the physically smaller 100."""
+        instead of the physically smaller 100. Floored at 125: on normal-
+        DPI monitors (where the OS reports 96) 100% reads noticeably
+        small at typical viewing distances, and the user can always drop
+        back down in Settings — an explicit choice overrides this."""
         try:
             ppp = float(self.tk.call('tk', 'scaling'))
             pct = ppp / self._TK_SCALING_BASE * 100.0
-            return int(max(75, min(200, round(pct / 25.0) * 25)))
+            return int(max(125, min(200, round(pct / 25.0) * 25)))
         except Exception:
-            return 100
+            return 125
 
     def get_ui_scale(self):
         """The scale currently applied — what the Settings menu shows even
