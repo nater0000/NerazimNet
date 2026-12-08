@@ -1069,11 +1069,14 @@ class App(ctk.CTk):
         except Exception as e:
             logging.debug(f"Failed to restore appearance mode: {e}")
         try:
-            # Local (per-device) first; the legacy synced value seeds it once.
-            saved_scale = self.get_local_setting('ui_scale', 100)
-            # Always apply — even 100% must override Tk/CTk's auto DPI
-            # scaling so the default density is identical on every display.
-            self.set_ui_scale(int(saved_scale or 100))
+            # Per-device preference; unset means "follow the display's
+            # scale" (a 150%-DPI display gets a 150% default).
+            saved_scale = self.get_local_setting('ui_scale', None)
+            pct = int(saved_scale) if saved_scale else self._detect_ui_scale_default()
+            # Always apply — even the default must override Tk/CTk's auto
+            # DPI scaling so density is consistent on every display. The
+            # startup apply never persists, so "unset" stays system-aware.
+            self.set_ui_scale(pct, persist=False)
         except (TypeError, ValueError) as e:
             logging.debug(f"Failed to restore ui_scale: {e}")
 
@@ -1282,13 +1285,34 @@ class App(ctk.CTk):
     # dials density up/down from there.
     _TK_SCALING_BASE = 96.0 / 72.0  # pixels-per-point at standard 96 DPI
 
-    def set_ui_scale(self, percent):
+    def _detect_ui_scale_default(self):
+        """System-derived default scale. Tk initializes 'tk scaling' from
+        the display's real DPI (pixels-per-point), so read it BEFORE we
+        pin it to the 96-DPI baseline and snap to a menu step. On a 150%
+        Windows display this returns 150 — matching every other app —
+        instead of the physically smaller 100."""
+        try:
+            ppp = float(self.tk.call('tk', 'scaling'))
+            pct = ppp / self._TK_SCALING_BASE * 100.0
+            return int(max(75, min(200, round(pct / 25.0) * 25)))
+        except Exception:
+            return 100
+
+    def get_ui_scale(self):
+        """The scale currently applied — what the Settings menu shows even
+        when nothing has been explicitly saved (system-derived default)."""
+        return getattr(self, '_ui_scale_pct', 100)
+
+    def set_ui_scale(self, percent, persist=True):
         """Scales all text/widgets — Tk 'scaling' for ttk/fonts and CTk's
-        widget scaling for its own widgets. percent: 75-200 (clamped)."""
+        widget scaling for its own widgets. percent: 75-200 (clamped).
+        persist=False for startup applies — only an explicit user choice
+        is saved, keeping the default system-aware."""
         try:
             factor = max(0.75, min(3.0, float(percent) / 100.0))
         except (TypeError, ValueError):
             factor = 1.0
+        self._ui_scale_pct = int(factor * 100)
         logging.info(f"Setting UI scale to {factor:.2f}x")
         try:
             # Stop CTk's auto DPI tracking from overriding our explicit
@@ -1318,12 +1342,13 @@ class App(ctk.CTk):
                     cb()
                 except Exception as e:
                     logging.debug(f"scale tag refresh failed: {e}")
-        try:
-            # Per-device, not synced — screen density is a property of this
-            # machine's display, not a shared preference.
-            self.config_manager.set_local_setting('ui_scale', int(percent))
-        except Exception as e:
-            logging.debug(f"Failed to persist ui_scale: {e}")
+        if persist:
+            try:
+                # Per-device, not synced — screen density is a property of
+                # this machine's display, not a shared preference.
+                self.config_manager.set_local_setting('ui_scale', int(percent))
+            except Exception as e:
+                logging.debug(f"Failed to persist ui_scale: {e}")
         
     def provision_server(self, server: dict, admin_pass: str = "", certbot_email: str = ""): # Made args optional
         """Starts the provisioning process for a server in a new thread."""

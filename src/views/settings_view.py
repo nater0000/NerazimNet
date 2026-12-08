@@ -391,7 +391,7 @@ class SettingsView(ctk.CTkFrame):
          current_mode = ctk.get_appearance_mode()
          self.appearance_menu.set(current_mode)
          try:
-             scale = int(self.controller.get_local_setting('ui_scale', 100) or 100)
+             scale = int(self.controller.get_ui_scale() or 100)
          except (TypeError, ValueError, AttributeError):
              scale = 100
          self.scale_menu.set(f"{scale}%")
