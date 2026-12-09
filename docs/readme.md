@@ -34,7 +34,7 @@ NerazimNet is a robust, multi-device reverse tunnel management application for W
 * **Multi-Device Sync**: Uses a bundled **Syncthing** instance to automatically and securely sync your encrypted configuration across all your devices — pair them either direction (generate an invite on one, accept it on the other).  
 * **Real-Time Status & Logs**: Tunnels show their live status (**Connecting**, **Connected**, **Error**) via the frpc admin API. View detailed FRP daemon logs directly within the app.  
 * **Rock-Solid Security**: All configuration is encrypted at rest with a **master password** and a **recovery key** system, plus a session **auto-lock** and exponential-backoff unlock throttling.
-* **Scalable, Themed UI**: Dark and light themes plus a persisted **UI Scale** setting (100–200%) that resizes text, rows, buttons, and inputs consistently.
+* **Scalable, Themed UI**: Dark and light themes plus a per-device **UI Scale** setting (75–200%) that resizes text, rows, buttons, and inputs consistently — the default follows your display's DPI, so a 150% Windows display starts at 150%.
 * **Encrypted Backups & Update Checks**: Export your encrypted config and keys as a zip from Settings, and check for new releases without leaving the app.
 * **System Tray Integration**: Runs quietly in the background and can be managed from the system tray (Windows/Linux; on macOS the app lives in the Dock).
 * **Desktop Notifications**: Get alerted when a tunnel drops unexpectedly and when it reconnects.
@@ -133,6 +133,36 @@ Note: If provisioning fails with a key error, generate or point to keys via **Se
 <!-- retake server-provision-fail-00.png: optional — error dialog is unchanged, still shows old theme -->
 
 <img src="./images/server-provision-fail-00.png" alt="NerazimNet Server Provisioning - Key Error Example" width="300">
+
+### **Provider Firewall (external network firewall)**
+
+Provisioning configures **UFW on the server itself**, but many VPS providers also enforce a *second* firewall in their cloud control panel, outside the VM — UFW rules can't touch it. If the panel policy doesn't allow the FRP port, tunnels will fail to connect even though provisioning succeeded and `ss` on the server shows frps listening.
+
+Required inbound rules: **TCP/22** (admin SSH), **TCP/80**, **TCP/443** (Nginx + ACME), and **TCP+UDP/7000** (FRP control + QUIC). The UDP half matters: pin it, don't just open TCP.
+
+**Example — opening a port on an IONOS VPS:**
+
+Step 1: Log in at [ionos.com](https://www.ionos.com) and open **Servers & Cloud**.  
+
+<img src="./images/ionos-firewall-01.png" alt="IONOS product home - Servers and Cloud" width="400">
+
+Step 2: Select your VPS (e.g., `ionos-01`) from the Servers list.  
+
+<img src="./images/ionos-firewall-02.png" alt="IONOS Cloud Panel - Servers list" width="400">
+
+Step 3: In the left **Infrastructure** menu, go to **Network → Firewall Policies**.  
+
+<img src="./images/ionos-firewall-03.png" alt="IONOS Cloud Panel - Firewall Policies menu" width="400">
+
+Step 4: Select the firewall policy assigned to your server, then add two rules: **Protocol TCP, Port 7000** and **Protocol UDP, Port 7000** (verify 22, 80, and 443 TCP are present while you're there). Confirm the policy's status is **Active** and attached to the server.  
+
+<img src="./images/ionos-firewall-04.png" alt="IONOS Cloud Panel - Firewall policy port list" width="400">
+
+A couple of hygiene notes that apply to any provider's panel firewall:
+
+* **Remove stale rules.** Rules inherited from template images (e.g. Plesk's 8443/8447) that nothing listens on are attack-surface noise — delete them.
+* **Other providers use different names** for the same feature — AWS Security Groups, Oracle NSGs/security lists, Hetzner Cloud Firewalls, DigitalOcean Cloud Firewalls. The requirement is the same: 7000 TCP+UDP must reach the VM.
+* **Propagation isn't instant.** After saving a rule, give it a minute before retrying a tunnel; there's no need to reboot the VPS.
 
 ## **4. Creating & Managing Tunnels**
 
@@ -299,7 +329,7 @@ The ServerProvisioner uses **Fabric** to execute secure, idempotent setup on a r
 
 * **Services Provisioned**: Installs and configures **frps** (as a hardened systemd service — `NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`, syscall/namespace restrictions), **Nginx**, **Certbot**, and **UFW**.  
 * **QUIC Tuning**: `net.core.rmem_max`/`wmem_max` are raised to 7.5 MB via `/etc/sysctl.d/` — frp's QUIC transport is throughput-limited by the kernel's small default UDP buffers.  
-* **Firewall Policy**: UFW is configured to allow inbound traffic on **TCP/22** (admin SSH), **TCP/80**, **TCP/443**, and **7000 TCP+UDP** (FRP control channel + QUIC).  
+* **Firewall Policy**: UFW is configured to allow inbound traffic on **TCP/22** (admin SSH), **TCP/80**, **TCP/443**, and **7000 TCP+UDP** (FRP control channel + QUIC). Many providers also enforce an **external firewall in their cloud panel** (IONOS Firewall Policies, AWS Security Groups, etc.) that UFW can't affect — it must allow the same ports; see the Provider Firewall walkthrough in Section 3.  
 * **Route Sync**: Nginx server blocks and Let's Encrypt certificates are provisioned up-front over admin SSH whenever a tunnel is saved, instead of lazily on connect. Per-tunnel **IP allow lists** and **rate-limit zones** (`nrz_*` files in sites-enabled — valid http-context directives riding the same include every route uses) are written in the same pass. `[::]` listeners are added automatically when the server's kernel has IPv6 enabled, so AAAA records work too.  
 * **Key-Based Admin Access**: The automation public key is deployed to the admin user during provisioning, with scoped NOPASSWD sudo rules for route sync.  
 * **Configuration Templating**: **Jinja2** is used to dynamically generate and deploy `frps.toml` and Nginx configuration files on the remote server.

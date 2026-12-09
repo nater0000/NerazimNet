@@ -33,6 +33,10 @@ Legend: 🔴 changed UI (retake required) · 🟡 new branding/theme (retake) ·
 | servers-01.png | Server row in "Setup Needed" state | 🔴 bigger fonts, `▾` group arrow |
 | provision-00.png | Provisioning credentials dialog (admin user/password + certbot email) | ⬜ doesn't exist — capture, then uncomment the `<img>` in readme |
 | server-provision-fail-00.png | Provisioning key-error dialog | 🟡 dialog unchanged but on new theme/fonts |
+| ionos-firewall-01.png | IONOS product home — Servers & Cloud tile | ✅ provider panel, external to app |
+| ionos-firewall-02.png | IONOS Cloud Panel — Servers list | ✅ provider panel |
+| ionos-firewall-03.png | IONOS Cloud Panel — Network → Firewall Policies nav | ✅ provider panel |
+| ionos-firewall-04.png | IONOS firewall policy port list | ✅ provider panel — update if IONOS redesigns |
 
 ## Tunnels (Section 4)
 
