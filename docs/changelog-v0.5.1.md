@@ -1,0 +1,28 @@
+# NerazimNet v0.5.1
+
+UI consistency pass: the Servers page is rebuilt on the same widget-row
+architecture as the Tunnels dashboard, plus provider-firewall
+documentation.
+
+## Features
+
+- **Servers page rebuilt as widget rows.** The old select-a-row-then-
+  click-a-toolbar Treeview is replaced by the dashboard's architecture:
+  a shared column spec between the header and every row, striped 36px
+  rows, per-cell colors, and real action buttons in each row.
+- **Per-row semantic actions.** Each server gets a primary action
+  button — 🔧 Provision while "Setup Needed", ↻ Sync Routes once Ready —
+  plus a ≡ menu (Provision/Re-run Setup, Sync Routes, Edit, Delete) on
+  right-click. Double-click edits; selection, hover highlight and
+  per-cell tooltips behave identically to the Tunnels page.
+- **Same chrome as Tunnels.** Sortable header columns with drag grips,
+  a live filter box, a status summary (`2 ready · 1 need setup`), a
+  legend strip, and the same density tiers — compact labels then
+  icon-only — as the window narrows. Action columns never shrink.
+- **Provider firewall documentation.** A new readme walkthrough covers
+  the *external* firewall layer provisioning can't touch (the IONOS
+  panel policy that caused the port-7000 timeouts), with screenshots of
+  opening TCP+UDP 7000 in the IONOS Cloud Panel, stale-rule hygiene
+  notes, and the equivalent feature names at AWS/Oracle/Hetzner/
+  DigitalOcean.
+
