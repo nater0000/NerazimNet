@@ -987,7 +987,7 @@ class DashboardView(ctk.CTkFrame):
         """Live status counter next to the Start/Stop controls."""
         counts = {"running": 0, "starting": 0, "error": 0,
                   "managed": 0, "stopped": 0}
-        for tid in self._tunnel_iids:
+        for tid in getattr(self, '_tunnel_iids', ()):
             counts[self._status_key(tid)] += 1
         total = sum(counts.values())
         if not total:
@@ -1106,6 +1106,9 @@ class DashboardView(ctk.CTkFrame):
         except Exception:
             pass
         self._hide_tooltip()
+        # Force a real rebuild — the fingerprint key doesn't cover theme
+        # or scale, and wrap bg colors/row heights were baked at build.
+        self._rebuild_key = None
         self.sync_tunnel_list()
 
     def _update_ctx_toggle(self, tid):

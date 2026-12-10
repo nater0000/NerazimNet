@@ -537,6 +537,7 @@ class ServersView(ctk.CTkFrame):
         self._apply_row_bg(sid)
 
     def _rebuild_rows(self, servers: list):
+        servers = [s for s in servers if s.get('id')]
         for child in self._rows_frame.winfo_children():
             child.destroy()
         self._rows.clear()
@@ -667,7 +668,7 @@ class ServersView(ctk.CTkFrame):
 
     def _update_summary(self):
         servers = [self.controller.get_object_by_id(sid)
-                   for sid in self._server_iids]
+                   for sid in getattr(self, '_server_iids', ())]
         servers = [s for s in servers if s]
         total = len(servers)
         ready = sum(1 for s in servers if s.get('is_provisioned'))
@@ -747,6 +748,9 @@ class ServersView(ctk.CTkFrame):
         except Exception:
             pass
         self._hide_tooltip()
+        # Force a real rebuild — the fingerprint key doesn't cover theme
+        # or scale, and wrap bg colors/row heights were baked at build.
+        self._rebuild_key = None
         self.load_servers()
 
     def _update_ctx_provision(self, sid):

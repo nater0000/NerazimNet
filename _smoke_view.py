@@ -16,7 +16,7 @@ class StubController:
                                 'resources', 'images')
             self.images = {}
             for name in ('add', 'start', 'stop', 'menu', 'logs', 'edit',
-                         'delete', 'copy'):
+                         'delete', 'copy', 'setup', 'sync'):
                 p = os.path.join(base, f'{name}.png')
                 if os.path.exists(p):
                     im = Image.open(p)
@@ -27,7 +27,12 @@ class StubController:
         except Exception:
             self.images = self.btn_images = self.solid_images = {}
         self.objects = {
-            'srv1': {'id': 'srv1', '_type': 'server', 'name': 'ionos-01'},
+            'srv1': {'id': 'srv1', '_type': 'server', 'name': 'ionos-01',
+                     'ip_address': '203.0.113.10', 'admin_user': 'nates',
+                     'transport': 'quic', 'certbot_email': 'ops@example.com'},
+            'srv2': {'id': 'srv2', '_type': 'server', 'name': 'vultr-02',
+                     'ip_address': '198.51.100.20', 'admin_user': 'root',
+                     'transport': 'tcp', 'certbot_email': ''},
             'tun1': {'id': 'tun1', '_type': 'tunnel', 'server_id': 'srv1',
                      'route_type': 'tunnel', 'remote_port': '8443',
                      'local_destination': 'localhost:3000', 'extra_ports': '9090,9091',
@@ -54,6 +59,19 @@ class StubController:
                          'short': 'Live via tcp'},
                 'tun2': {'status': 'error', 'message': 'Unreachable :7000',
                          'short': 'Unreachable :7000'}}
+
+    def get_servers(self):
+        return [o for o in self.objects.values() if o.get('_type') == 'server']
+
+    def get_server_statuses(self):
+        return {'srv1': {'status': 'ready', 'message': 'Online'},
+                'srv2': {'status': 'unprovisioned', 'message': 'Setup Needed'}}
+
+    def add_new_server(self): self.calls.append('add_srv')
+    def edit_server(self, s): self.calls.append(('edit_srv', s))
+    def delete_server(self, s): self.calls.append(('del_srv', s))
+    def provision_server(self, s): self.calls.append(('prov', s))
+    def sync_server_routes(self, s): self.calls.append(('sync', s))
 
     def add_new_tunnel(self): self.calls.append('add')
     def start_all_tunnels(self): self.calls.append('start_all')
@@ -106,6 +124,28 @@ def main():
             step(lambda: view._set_density(0), "icon")
             step(lambda: view._set_density(2), "wide")
             step(view.on_leave, "on_leave")
+
+            from views.servers_view import ServersView
+            sv = ServersView(root, StubController())
+            step(sv.on_enter, "sv enter")
+            step(lambda: sv._sort_by("status"), "sv sort status")
+            step(lambda: sv._sort_by("name"), "sv sort name")
+            step(lambda: sv._filter_var.set("ion"), "sv filter")
+            step(lambda: sv._filter_var.set(""), "sv unfilter")
+            step(lambda: sv._select('srv1'), "sv select")
+            step(lambda: sv._row_enter('srv1'), "sv hover")
+            step(lambda: sv._row_leave(ev, 'srv1'), "sv unhover")
+            step(lambda: sv._grip_press(ev, 2), "sv grip press")
+            step(lambda: sv._grip_drag(ev), "sv grip drag")
+            step(lambda: sv._grip_release(ev), "sv grip release")
+            step(lambda: sv._act_sync('srv1'), "sv sync")
+            step(lambda: sv._update_ctx_provision('srv1'), "sv ctx ready")
+            step(lambda: sv._update_ctx_provision('srv2'), "sv ctx needed")
+            step(lambda: sv._set_density(0), "sv icon")
+            step(lambda: sv._set_density(1), "sv compact")
+            step(lambda: sv._set_density(2), "sv wide")
+            step(sv.on_theme_changed, "sv theme")
+            sv.destroy()
             root.after(300, root.destroy)
         except Exception:
             traceback.print_exc()

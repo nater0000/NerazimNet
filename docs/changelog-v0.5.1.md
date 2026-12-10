@@ -26,3 +26,13 @@ documentation.
   notes, and the equivalent feature names at AWS/Oracle/Hetzner/
   DigitalOcean.
 
+## Fixes
+
+- **List rows now repaint on theme/scale change.** Switching appearance
+  mode or UI scale no longer leaves Tunnels/Servers rows with stale
+  stripe colors and row heights — the cached layout fingerprint is
+  cleared so rows rebuild against the new palette and metrics.
+- **Hardened server list rebuild** against server records missing an
+  `id` field, and guarded the status summary against configure events
+  arriving before the view finishes constructing.
+
