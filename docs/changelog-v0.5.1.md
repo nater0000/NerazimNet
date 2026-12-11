@@ -19,6 +19,15 @@ documentation.
   a live filter box, a status summary (`2 ready · 1 need setup`), a
   legend strip, and the same density tiers — compact labels then
   icon-only — as the window narrows. Action columns never shrink.
+- **Sync listeners moved off the stock port.** The bundled Syncthing now
+  binds its TCP+QUIC sync listeners on 22210+ (first free port) instead
+  of the stock 22000 — a coexistence fix for machines that also run
+  upstream Syncthing, where whichever instance started second silently
+  lost its inbound listener and degraded to outbound/relay-only sync.
+  Startup scans for a free port (TCP and QUIC both need it), rewrites
+  existing configs before launch, and re-points fresh installs via the
+  API. Peers learn the port through discovery, so nothing else needs
+  configuring.
 - **Provider firewall documentation.** A new readme walkthrough covers
   the *external* firewall layer provisioning can't touch (the IONOS
   panel policy that caused the port-7000 timeouts), with screenshots of
