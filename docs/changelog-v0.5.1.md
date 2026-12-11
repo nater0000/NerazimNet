@@ -35,4 +35,17 @@ documentation.
 - **Hardened server list rebuild** against server records missing an
   `id` field, and guarded the status summary against configure events
   arriving before the view finishes constructing.
+- **Striped + right-click consistency on secondary pages.** The Settings
+  device list, History panes, and Debug object list now share the
+  same even/odd striping as the widget-row lists, and device removal
+  moved to a right-click context menu (Copy Syncthing ID / Remove
+  Device) — no more select-then-bottom-button.
+
+## Security
+
+- **Bundled Syncthing bumped to v2.2.0.** Fixes an upstream security
+  issue where a trusted peer device could craft requests to receive
+  block data recently sent to a different peer and folder, bypassing
+  folder separation. Syncthing carries your synced config between
+  devices, so this affects a peer on your own cluster.
 
