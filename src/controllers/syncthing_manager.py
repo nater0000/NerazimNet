@@ -82,8 +82,10 @@ class SyncthingManager:
             raise RuntimeError(f"Cannot create Syncthing config directory: {e}") from e
 
         # Re-point the sync listeners off stock 22000 before launch —
-        # patches config.xml for existing installs; fresh installs are
-        # finalized via REST once the API is up.
+        # generate config.xml on fresh installs so the listener rewrite
+        # happens before the process ever serves (we must never hold
+        # 22000: stock clients treat it as a stock peer's port).
+        self._ensure_generated_config(config_path)
         self._listen_port = self._prepare_listen_port(config_path)
 
         # --- Clean up any orphaned background processes holding the database lock ---
@@ -338,6 +340,34 @@ class SyncthingManager:
     # Sync listener port (non-default, collision-proof)
     # ------------------------------------------------------------------
 
+    # 'default' expands to tcp+quic+relay upstream — when we replace it
+    # the relay entry must be added back or inbound-via-relay is lost.
+    RELAY_ADDRESS = 'dynamic+https://relays.syncthing.net/endpoint'
+
+    def _ensure_generated_config(self, config_path):
+        """Fresh installs have no config.xml — generate one now so the
+        listeners get rewritten before the first serve, keeping the
+        process off stock 22000 entirely. --no-port-probing yields the
+        literal 'default' listener (our rewrite path) instead of
+        generate's own probe, which would take 22000 when free."""
+        config_xml = os.path.join(config_path, "config.xml")
+        if os.path.exists(config_xml):
+            return
+        logging.info("Fresh install — generating Syncthing config...")
+        cmd = [self.syncthing_exe_path, 'generate',
+               f'--home={config_path}', '--no-port-probing']
+        kwargs = {'capture_output': True, 'text': True, 'timeout': 30}
+        if sys.platform == 'win32':
+            kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
+        try:
+            result = subprocess.run(cmd, **kwargs)
+            if result.returncode != 0 or not os.path.exists(config_xml):
+                logging.warning(
+                    f"'syncthing generate' failed (rc={result.returncode}); "
+                    "first launch self-generates and is fixed via REST.")
+        except Exception as e:
+            logging.warning(f"Could not pre-generate Syncthing config: {e}")
+
     @staticmethod
     def _port_free(port, sock_type=socket.SOCK_STREAM) -> bool:
         try:
@@ -412,13 +442,23 @@ class SyncthingManager:
             options = root.find('options')
             if options is None:
                 return
+            removed_default = False
             for node in list(options.findall('listenAddress')):
                 text = (node.text or '').strip()
-                if text == 'default' or text.startswith(('tcp://', 'quic://')):
+                if text == 'default':
+                    removed_default = True
+                    options.remove(node)
+                elif text.startswith(('tcp://', 'quic://')):
                     options.remove(node)
             for scheme in ('tcp', 'quic'):
                 el = ET.SubElement(options, 'listenAddress')
                 el.text = f'{scheme}://0.0.0.0:{port}'
+            # 'default' included relay listening — restore it explicitly
+            if removed_default and not any(
+                    (n.text or '').strip().startswith('dynamic+')
+                    for n in options.findall('listenAddress')):
+                el = ET.SubElement(options, 'listenAddress')
+                el.text = self.RELAY_ADDRESS
             tree.write(config_xml, encoding='UTF-8', xml_declaration=True)
             logging.info(f"Syncthing sync listeners set to port {port} (tcp+quic).")
         except Exception as e:
@@ -443,6 +483,10 @@ class SyncthingManager:
                     if not str(a).startswith(('tcp://', 'quic://'))
                     and a != 'default']
             new_addrs = want + kept
+            # 'default' included relay listening — restore it explicitly
+            if 'default' in have and not any(
+                    str(a).startswith('dynamic+') for a in new_addrs):
+                new_addrs.append(self.RELAY_ADDRESS)
             if have == new_addrs:
                 return
             options['listenAddresses'] = new_addrs

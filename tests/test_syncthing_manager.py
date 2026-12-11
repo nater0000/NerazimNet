@@ -95,6 +95,17 @@ class TestWriteListenAddresses:
         assert _listen_addrs(cfg) == ['tcp://0.0.0.0:22210',
                                       'quic://0.0.0.0:22210']
 
+    def test_default_alone_restores_relay(self, manager, tmp_path):
+        # 'default' expands to tcp+quic+relay upstream — replacing it
+        # must not silently drop inbound-via-relay on fresh installs.
+        cfg = _write_config(str(tmp_path),
+                            '        <listenAddress>default</listenAddress>\n')
+        manager._write_listen_addresses(cfg, 22210)
+        addrs = _listen_addrs(cfg)
+        assert 'tcp://0.0.0.0:22210' in addrs
+        assert 'quic://0.0.0.0:22210' in addrs
+        assert SyncthingManager.RELAY_ADDRESS in addrs
+
 
 class TestPortScan:
     def test_finds_free_port(self, manager):
@@ -175,8 +186,44 @@ class TestApplyListenAddresses:
         addrs = manager.api_client._config['options']['listenAddresses']
         assert relay in addrs and 'default' not in addrs
 
+    def test_default_alone_restores_relay_rest(self, manager):
+        manager.api_client = FakeApi(['default'])
+        manager._listen_port = 22210
+        manager._apply_listen_addresses()
+        addrs = manager.api_client._config['options']['listenAddresses']
+        assert SyncthingManager.RELAY_ADDRESS in addrs
+
     def test_no_port_noop(self, manager):
         manager.api_client = FakeApi(['default'])
         manager._listen_port = 0
         manager._apply_listen_addresses()
         assert manager.api_client._config['options']['listenAddresses'] == ['default']
+
+
+@pytest.mark.skipif(sys.platform != 'win32',
+                    reason='only the Windows syncthing.exe is bundled in-repo')
+class TestGenerateConfig:
+    def test_fresh_install_pipeline(self, manager, tmp_path):
+        config_dir = os.path.join(str(tmp_path), 'syncthing_config')
+        manager.syncthing_exe_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            'resources', 'syncthing', 'syncthing.exe')
+        os.makedirs(config_dir)
+        manager._ensure_generated_config(config_dir)
+        cfg = os.path.join(config_dir, 'config.xml')
+        assert os.path.exists(cfg)
+        # generate --no-port-probing yields 'default' → our rewrite path
+        assert 'default' in _listen_addrs(cfg)
+        port = manager._prepare_listen_port(config_dir)
+        assert port >= manager.SYNC_LISTEN_BASE
+        addrs = _listen_addrs(cfg)
+        assert f'tcp://0.0.0.0:{port}' in addrs
+        assert SyncthingManager.RELAY_ADDRESS in addrs
+        assert 'default' not in addrs
+
+    def test_generate_skipped_when_config_exists(self, manager, tmp_path):
+        config_dir = os.path.join(str(tmp_path), 'syncthing_config')
+        cfg = _write_config(config_dir, '        <listenAddress>default</listenAddress>\n')
+        before = os.path.getmtime(cfg)
+        manager._ensure_generated_config(config_dir)
+        assert os.path.getmtime(cfg) == before  # untouched
