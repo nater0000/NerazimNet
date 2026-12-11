@@ -4,7 +4,8 @@ import logging
 from tkinter import ttk
 
 from utils.version import get_version
-from views.tree_style import apply_tree_style, palette, tk_color
+from views.tree_style import (apply_tree_style, palette, tk_color,
+                              stripe_tag, stripe_tree)
 
 
 class DebugView(ctk.CTkFrame):
@@ -54,6 +55,7 @@ class DebugView(ctk.CTkFrame):
 
     def on_theme_changed(self):
         self.object_tree.tag_configure("placeholder", foreground=palette()["fg_dim"])
+        stripe_tree(self.object_tree)
 
     def on_enter(self):
         logging.info("Entering Debug View.")
@@ -77,11 +79,12 @@ class DebugView(ctk.CTkFrame):
                     item[1].get('type', 'Unknown'),
                     item[1].get('hostname', item[1].get('name', item[0]))))
 
-            for obj_id, obj_data in sorted_items:
+            for i, (obj_id, obj_data) in enumerate(sorted_items):
                 obj_type = obj_data.get('type', 'Unknown')
                 name = obj_data.get('hostname') or obj_data.get('name') or obj_id[:8]
                 self.object_tree.insert("", "end", iid=obj_id,
-                                        text=f"{obj_type.title()}: {name}")
+                                        text=f"{obj_type.title()}: {name}",
+                                        tags=(stripe_tag(i),))
         except Exception as e:
             logging.error(f"Error populating debug object list: {e}", exc_info=True)
 

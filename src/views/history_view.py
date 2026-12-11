@@ -2,7 +2,8 @@ import customtkinter as ctk
 import logging
 import threading
 from tkinter import ttk
-from views.tree_style import apply_tree_style, palette, tk_color
+from views.tree_style import (apply_tree_style, palette, tk_color,
+                              stripe_tag, stripe_tree)
 
 
 class HistoryView(ctk.CTkFrame):
@@ -64,6 +65,8 @@ class HistoryView(ctk.CTkFrame):
     def on_theme_changed(self):
         self.file_tree.tag_configure("placeholder", foreground=palette()["fg_dim"])
         self.version_tree.tag_configure("placeholder", foreground=palette()["fg_dim"])
+        stripe_tree(self.file_tree)
+        stripe_tree(self.version_tree)
 
     def on_enter(self):
         self._populate_file_browser()
@@ -80,18 +83,20 @@ class HistoryView(ctk.CTkFrame):
         try:
             file_index = self.controller.get_history_file_index()
             if not file_index:
-                self.file_tree.insert("", "end", text="No configuration history found.",
+                self.file_tree.insert("", "end", iid="__empty__",
+                                      text="No configuration history found.",
                                       tags=("placeholder",))
                 self.file_tree.tag_configure("placeholder", foreground=palette()["fg_dim"])
                 return
 
-            for file_item in sorted(file_index, key=lambda x: x.get('name', '')):
+            for i, file_item in enumerate(sorted(file_index, key=lambda x: x.get('name', ''))):
                 file_id = file_item.get('id')
                 if not file_id:
                     logging.warning(f"Skipping file item with no ID: {file_item}")
                     continue
                 self.file_tree.insert("", "end", iid=file_id,
-                                      text=file_item.get('name', 'Unnamed File'))
+                                      text=file_item.get('name', 'Unnamed File'),
+                                      tags=(stripe_tag(i),))
         except Exception as e:
             logging.error(f"Error populating file browser: {e}", exc_info=True)
 
@@ -124,7 +129,8 @@ class HistoryView(ctk.CTkFrame):
         try:
             version_history = self.controller.get_file_version_history(file_id)
             if not version_history:
-                self.version_tree.insert("", "end", text="No versions found.",
+                self.version_tree.insert("", "end", iid="__empty__",
+                                         text="No versions found.",
                                          tags=("placeholder",))
                 self.version_tree.tag_configure("placeholder", foreground=palette()["fg_dim"])
                 return
@@ -138,7 +144,8 @@ class HistoryView(ctk.CTkFrame):
                 self._version_timestamps.append(timestamp)
                 self.version_tree.insert(
                     "", "end", iid=str(idx),
-                    text=f"{timestamp.strftime('%Y-%m-%d %H:%M:%S')}  ({action})")
+                    text=f"{timestamp.strftime('%Y-%m-%d %H:%M:%S')}  ({action})",
+                    tags=(stripe_tag(idx),))
         except Exception as e:
             logging.error(f"Error loading version history for {file_id}: {e}", exc_info=True)
 

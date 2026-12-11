@@ -395,6 +395,29 @@ def tk_colors(key: str) -> tuple:
     return (_LIGHT[key], _DARK[key])
 
 
+def blend(hex_a: str, hex_b: str, t: float) -> str:
+    """Linear hex blend — the same shade math the widget-row lists use."""
+    a = tuple(int(hex_a[i:i + 2], 16) for i in (1, 3, 5))
+    b = tuple(int(hex_b[i:i + 2], 16) for i in (1, 3, 5))
+    return '#' + ''.join(f'{int(round(x + (y - x) * t)):02x}'
+                         for x, y in zip(a, b))
+
+
+def stripe_tag(index: int) -> str:
+    """The even/odd tag a Treeview row should carry for striping."""
+    return "even" if index % 2 == 0 else "odd"
+
+
+def stripe_tree(tree):
+    """(Re)apply even/odd stripe tag colors from the active palette, using
+    the exact blend the widget-row lists paint. Tag each inserted row with
+    stripe_tag(i); call again from on_theme_changed() — tag colors capture
+    the palette at configure time."""
+    pal = palette()
+    tree.tag_configure("even", background=pal["bg"])
+    tree.tag_configure("odd", background=blend(pal["bg"], pal["bg_header"], 0.30))
+
+
 def shade(color: str, factor: float = 0.78) -> str:
     """Darken a '#rrggbb' color — for CTk button hover_color."""
     color = color.lstrip('#')

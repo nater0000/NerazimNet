@@ -2,11 +2,12 @@ import customtkinter as ctk
 import logging
 import os
 import sys
-from tkinter import ttk
+from tkinter import ttk, Menu
 from PIL import ImageTk
 from views.tree_style import (apply_tree_style, palette, tk_color,
                               ctk_label, status_text_color,
-                              PlaceholderEntry)
+                              PlaceholderEntry, stripe_tag, stripe_tree,
+                              menu_kwargs, menu_icon, update_menu)
 
 class SettingsView(ctk.CTkFrame):
     def __init__(self, parent, controller):
@@ -52,6 +53,13 @@ class SettingsView(ctk.CTkFrame):
 
     def on_theme_changed(self):
         self.devices_tree.tag_configure("placeholder", foreground=palette()["fg_dim"])
+        stripe_tree(self.devices_tree)
+        update_menu(self._dev_menu)
+        pal = palette()
+        self._dev_menu.entryconfigure(self._dev_copy_idx,
+                                      foreground=pal["info"])
+        self._dev_menu.entryconfigure(self._dev_rm_idx,
+                                      foreground=pal["status_err"])
 
     def on_enter(self):
         """Called every time the view is shown to refresh all dynamic data."""
@@ -91,7 +99,6 @@ class SettingsView(ctk.CTkFrame):
                    command=self.controller.accept_device_invite).pack(side="left", padx=4)
 
         # Native Treeview for other devices
-        apply_tree_style()
         ctk_label(tab, text="Other Synced Devices",
                      font=ctk.CTkFont(size=14, weight="bold")).pack(anchor="w", padx=10)
         devices_frame = ctk.CTkFrame(tab, fg_color=tk_color("bg"))
@@ -107,16 +114,33 @@ class SettingsView(ctk.CTkFrame):
         self.devices_tree.column("#0", width=200, minwidth=120, stretch=True)
         self.devices_tree.column("devid", width=380, minwidth=200, stretch=True)
         self.devices_tree.tag_configure("placeholder", foreground=palette()["fg_dim"])
+        stripe_tree(self.devices_tree)
         dev_vsb = ttk.Scrollbar(devices_frame, orient="vertical",
                                 command=self.devices_tree.yview)
         self.devices_tree.configure(yscrollcommand=dev_vsb.set)
         self.devices_tree.grid(row=0, column=0, padx=4, pady=4, sticky="nsew")
         dev_vsb.grid(row=0, column=1, sticky="ns")
 
-        remove_row = ctk.CTkFrame(tab, fg_color="transparent")
-        remove_row.pack(fill="x", padx=10, pady=(0, 5))
-        ttk.Button(remove_row, text="Remove Selected Device", style="danger.TButton",
-                   command=self._remove_selected_device).pack(side="right", padx=5, pady=5)
+        # Right-click context menu — the same affordance Tunnels/Servers
+        # rows use (≡ menu / Button-3) instead of select-then-toolbar.
+        self._dev_menu = Menu(self, tearoff=0, **menu_kwargs())
+        pal = palette()
+        self._dev_menu.add_command(
+            label="  Copy Syncthing ID   ", command=self._copy_selected_device_id,
+            foreground=pal["info"],
+            image=menu_icon("copy", color=pal["info"]), compound="left")
+        self._dev_copy_idx = self._dev_menu.index("end")
+        self._dev_menu.add_separator()
+        self._dev_menu.add_command(
+            label="  Remove Device   ", command=self._remove_selected_device,
+            foreground=pal["status_err"],
+            image=menu_icon("delete", color=pal["status_err"]), compound="left")
+        self._dev_rm_idx = self._dev_menu.index("end")
+        self.devices_tree.bind("<Button-3>", self._on_device_menu)
+
+        ctk_label(tab, text="Right-click a device for actions",
+                  font=ctk.CTkFont(size=11),
+                  text_color=tk_color("fg_dim")).pack(anchor="e", padx=12, pady=(0, 6))
 
         # Firewall repair — Windows-only (interactive firewall prompts don't
         # exist on macOS/Linux the same way)
@@ -150,11 +174,29 @@ class SettingsView(ctk.CTkFrame):
                                      tags=("placeholder",))
             return
 
-        for client in sorted(other_clients, key=lambda c: c.get('name', '')):
+        for i, client in enumerate(sorted(other_clients, key=lambda c: c.get('name', ''))):
             client_id = client.get('syncthing_id', 'Unknown ID')
             self.devices_tree.insert("", "end", iid=client_id,
                                      text=client.get('name', 'Unnamed Device'),
-                                     values=(client_id,))
+                                     values=(client_id,), tags=(stripe_tag(i),))
+
+    def _on_device_menu(self, event):
+        iid = self.devices_tree.identify_row(event.y)
+        if not iid or iid == "__empty__":
+            return
+        self.devices_tree.selection_set(iid)
+        update_menu(self._dev_menu)
+        self._dev_menu.tk_popup(event.x_root, event.y_root)
+
+    def _copy_selected_device_id(self):
+        sel = self.devices_tree.selection()
+        if not sel or sel[0] == "__empty__":
+            return
+        values = self.devices_tree.item(sel[0], "values")
+        if not values:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(values[0])
 
     def _remove_selected_device(self):
         sel = self.devices_tree.selection()
