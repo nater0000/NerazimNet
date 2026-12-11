@@ -81,13 +81,6 @@ class SyncthingManager:
             logging.error(f"Cannot create Syncthing config directory {config_path}: {e}")
             raise RuntimeError(f"Cannot create Syncthing config directory: {e}") from e
 
-        # Re-point the sync listeners off stock 22000 before launch —
-        # generate config.xml on fresh installs so the listener rewrite
-        # happens before the process ever serves (we must never hold
-        # 22000: stock clients treat it as a stock peer's port).
-        self._ensure_generated_config(config_path)
-        self._listen_port = self._prepare_listen_port(config_path)
-
         # --- Clean up any orphaned background processes holding the database lock ---
         try:
             if sys.platform == 'win32':
@@ -111,6 +104,15 @@ class SyncthingManager:
             time.sleep(1) # Give the OS a moment to release file locks
         except Exception as e:
             logging.debug(f"Zombie cleanup failed or skipped: {e}")
+
+        # Re-point the sync listeners off stock 22000 before launch —
+        # generate config.xml on fresh installs so the listener rewrite
+        # happens before the process ever serves (we must never hold
+        # 22000: stock clients treat it as a stock peer's port). Runs
+        # after zombie cleanup so an orphaned syncthing can't hold our
+        # preferred port hostage.
+        self._ensure_generated_config(config_path)
+        self._listen_port = self._prepare_listen_port(config_path)
 
         current_port = base_port
 
