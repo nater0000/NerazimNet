@@ -28,7 +28,7 @@ from controllers.server_provisioner import ServerProvisioner
 from utils.paths import get_app_data_dir
 
 # --- Views ---
-from views.tree_style import ctk_label, status_text_color, tk_color
+from views.tree_style import ctk_label, hover_color, status_text_color, tk_color
 from views.dashboard_view import DashboardView
 from views.servers_view import ServersView
 from views.settings_view import SettingsView
@@ -1222,6 +1222,19 @@ class App(ctk.CTk):
                  except Exception as e: logging.error(f"Error calling on_enter for {page_name}: {e}", exc_info=True)
             frame_to_show.grid(row=0, column=0, padx=0, pady=0, sticky="nsew") # Make visible
             frame_to_show.tkraise() # Bring to front
+            self._update_nav_highlight(page_name)
+
+    def _update_nav_highlight(self, page_name: str):
+        """Accent-fill the sidebar button for the visible view."""
+        for btn in self.nav_buttons:
+            if not btn.winfo_exists():
+                continue
+            if getattr(btn, 'view_name', None) == page_name:
+                btn.configure(fg_color=tk_color("accent"),
+                              hover_color=hover_color("accent"))
+            else:
+                btn.configure(fg_color="transparent",
+                              hover_color=("gray75", "gray25"))
 
     def refresh_dashboard(self):
         """Refreshes the dashboard view if it exists."""

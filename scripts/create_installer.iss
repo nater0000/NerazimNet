@@ -40,6 +40,10 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\NerazimNet.exe"; Tasks: des
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop icon"; GroupDescription: "Additional icons:";
+Name: "startupentry"; Description: "Launch &NerazimNet when you sign in"; GroupDescription: "Additional icons:"; Flags: checkedonce
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "NerazimNet"; ValueData: """{app}\NerazimNet.exe"""; Tasks: startupentry; Flags: uninsdeletevalue
 
 [Run]
 ; Launch the application after installation
