@@ -21,6 +21,12 @@ def main():
     """
     from utils.logger import setup_logger
     setup_logger()
+    if '--cli' in sys.argv:
+        # Command-line passthrough: `NerazimNet.exe --cli <args>` runs the
+        # same `nn` interface shipped via `pip install` / `python src/cli.py`.
+        import cli
+        sys.argv = ['nn'] + [a for a in sys.argv[1:] if a != '--cli']
+        sys.exit(cli.main())
     if '--daemon' in sys.argv:
         # Headless supervisor mode — launched by the OS service
         # (Scheduled Task / systemd user / LaunchAgent), owns frpc

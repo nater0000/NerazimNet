@@ -41,6 +41,7 @@ export default defineConfig({
         text: 'Project',
         items: [
           { text: 'iOS companion app', link: '/ios-companion-app' },
+          { text: 'CLI & config deploys', link: '/cli-and-config-deploys' },
         ],
       },
       {

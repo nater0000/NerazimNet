@@ -36,7 +36,11 @@ dependencies = [
     "pystray",
     "emoji",
     "jinja2",
+    "keyring>=25,<26",
 ]
+
+[project.scripts]
+nn = "src.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest", "PyInstaller"]
