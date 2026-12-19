@@ -18,7 +18,7 @@ Two horizons:
 
 - Dedicated Syncthing v2.0.16 instance on this PC
   (`--home %APPDATA%\NppSync-syncthing`, GUI `127.0.0.1:18385`) sharing
-  `C:\Users\nates\Sync\NppSync` — this is the plugin's `remote_dir`.
+  `%USERPROFILE%\Sync\NppSync` — this is the plugin's `remote_dir`.
 - iPhone: **Synctrain** (free, OSS, MPL-2.0) joins the share; files surface in
   the Files app via its File Provider → edit in Runestone etc.
 - Known limits (inherent to iOS, not fixable): Synctrain syncs only while the

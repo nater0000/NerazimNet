@@ -28,7 +28,7 @@ class StubController:
             self.images = self.btn_images = self.solid_images = {}
         self.objects = {
             'srv1': {'id': 'srv1', '_type': 'server', 'name': 'ionos-01',
-                     'ip_address': '203.0.113.10', 'admin_user': 'nates',
+                     'ip_address': '203.0.113.10', 'admin_user': 'admin',
                      'transport': 'quic', 'certbot_email': 'ops@example.com'},
             'srv2': {'id': 'srv2', '_type': 'server', 'name': 'vultr-02',
                      'ip_address': '198.51.100.20', 'admin_user': 'root',
