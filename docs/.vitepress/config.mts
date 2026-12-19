@@ -33,8 +33,8 @@ export default defineConfig({
         text: 'Guide',
         items: [
           { text: 'Getting started', link: '/guide/getting-started' },
+          { text: 'Screenshots', link: '/guide/screenshots' },
           { text: 'User manual', link: '/readme' },
-          { text: 'Screenshots', link: '/screenshots' },
         ],
       },
       {
