@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 430" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+  <defs>
+    <marker id="ah-green" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#22c55e"/>
+    </marker>
+    <marker id="ah-cyan" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#22d3ee"/>
+    </marker>
+    <marker id="ah-gray" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#94a3b8"/>
+    </marker>
+    <style>
+      .lbl   { font: 600 13px/1.3 system-ui, sans-serif; fill: #64748b; }
+      .title { font: 700 15px/1.3 system-ui, sans-serif; fill: #334155; }
+      .step  { font: 700 13px/1.3 system-ui, sans-serif; fill: #16a34a; }
+      .chip  { font: 700 12px/1.3 system-ui, sans-serif; fill: #ffffff; }
+      .note  { font: 400 11.5px/1.3 system-ui, sans-serif; fill: #94a3b8; }
+      .mono  { font: 500 12px/1.3 ui-monospace, 'Cascadia Code', Consolas, monospace; fill: #0f766e; }
+      @media (prefers-color-scheme: dark) {
+        .lbl   { fill: #94a3b8; }
+        .title { fill: #e2e8f0; }
+        .step  { fill: #4ade80; }
+        .mono  { fill: #5eead4; }
+      }
+    </style>
+  </defs>
+
+  <!-- step 1: DNS -->
+  <rect x="300" y="8" width="300" height="46" rx="10" fill="rgba(34,211,238,0.10)" stroke="#22d3ee" stroke-opacity="0.5"/>
+  <text class="step" x="450" y="26" text-anchor="middle">1 · Point DNS at the VPS</text>
+  <text class="mono" x="450" y="43" text-anchor="middle">*.example.com → VPS IP</text>
+
+  <!-- ===== Your PC ===== -->
+  <rect x="24" y="110" width="220" height="240" rx="14" fill="rgba(34,197,94,0.05)" stroke="#22c55e" stroke-opacity="0.55"/>
+  <text class="title" x="134" y="136" text-anchor="middle">Your PC</text>
+  <text class="note" x="134" y="153" text-anchor="middle">behind NAT — zero inbound ports</text>
+
+  <rect x="40" y="166" width="188" height="40" rx="8" fill="rgba(34,197,94,0.10)" stroke="#22c55e" stroke-opacity="0.35"/>
+  <text class="lbl" x="134" y="182" text-anchor="middle">NerazimNet app</text>
+  <text class="note" x="134" y="197" text-anchor="middle">config · sync · tray</text>
+
+  <rect x="40" y="216" width="188" height="40" rx="8" fill="rgba(34,197,94,0.10)" stroke="#22c55e" stroke-opacity="0.35"/>
+  <text class="lbl" x="134" y="232" text-anchor="middle">frpc daemon</text>
+  <text class="note" x="134" y="247" text-anchor="middle">one process, all tunnels</text>
+
+  <rect x="40" y="266" width="188" height="40" rx="8" fill="rgba(34,197,94,0.10)" stroke="#22c55e" stroke-opacity="0.35"/>
+  <text class="lbl" x="134" y="282" text-anchor="middle">local services</text>
+  <text class="mono" x="134" y="297" text-anchor="middle">localhost:3000 · :8443</text>
+
+  <!-- ===== VPS ===== -->
+  <rect x="354" y="110" width="232" height="240" rx="14" fill="rgba(34,211,238,0.05)" stroke="#22d3ee" stroke-opacity="0.55"/>
+  <text class="title" x="470" y="136" text-anchor="middle">VPS — the router</text>
+  <text class="note" x="470" y="153" text-anchor="middle">one (or more) cheap boxes</text>
+
+  <rect x="372" y="166" width="196" height="40" rx="8" fill="rgba(34,211,238,0.10)" stroke="#22d3ee" stroke-opacity="0.35"/>
+  <text class="lbl" x="470" y="182" text-anchor="middle">frps</text>
+  <text class="note" x="470" y="197" text-anchor="middle">QUIC listener :7000</text>
+
+  <rect x="372" y="216" width="196" height="40" rx="8" fill="rgba(34,211,238,0.10)" stroke="#22d3ee" stroke-opacity="0.35"/>
+  <text class="lbl" x="470" y="232" text-anchor="middle">Nginx :443</text>
+  <text class="note" x="470" y="247" text-anchor="middle">TLS · basic-auth · IP allowlist</text>
+
+  <rect x="372" y="266" width="196" height="40" rx="8" fill="rgba(34,211,238,0.10)" stroke="#22d3ee" stroke-opacity="0.35"/>
+  <text class="lbl" x="470" y="282" text-anchor="middle">firewalls</text>
+  <text class="note" x="470" y="297" text-anchor="middle">UFW + provider panel</text>
+
+  <!-- ===== Client ===== -->
+  <rect x="690" y="150" width="186" height="120" rx="14" fill="rgba(148,163,184,0.08)" stroke="#94a3b8" stroke-opacity="0.55"/>
+  <text class="title" x="783" y="176" text-anchor="middle">Client</text>
+  <text class="note" x="783" y="193" text-anchor="middle">browser · phone · anyone</text>
+  <text class="mono" x="783" y="226" text-anchor="middle">app.example.com</text>
+
+  <!-- step 2: outbound tunnel PC -> VPS -->
+  <circle cx="299" cy="238" r="11" fill="#22c55e"/>
+  <text class="chip" x="299" y="242.5" text-anchor="middle">2</text>
+  <line x1="244" y1="258" x2="350" y2="258" stroke="#22c55e" stroke-width="2" marker-end="url(#ah-green)"/>
+  <text class="note" x="299" y="276" text-anchor="middle">frpc → frps · QUIC</text>
+
+  <!-- return path inside tunnel -->
+  <line x1="350" y1="320" x2="244" y2="320" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#ah-gray)"/>
+  <text class="note" x="299" y="338" text-anchor="middle">proxied back</text>
+
+  <!-- step 3: client -> VPS https -->
+  <circle cx="638" cy="168" r="11" fill="#22d3ee"/>
+  <text class="chip" x="638" y="172.5" text-anchor="middle">3</text>
+  <line x1="686" y1="210" x2="590" y2="210" stroke="#22d3ee" stroke-width="2" marker-end="url(#ah-cyan)"/>
+  <text class="note" x="638" y="230" text-anchor="middle">HTTPS :443</text>
+
+  <!-- DNS arrow into VPS -->
+  <line x1="450" y1="54" x2="450" y2="106" stroke="#22d3ee" stroke-width="1.6" stroke-dasharray="4 4" marker-end="url(#ah-cyan)"/>
+
+  <!-- footer notes -->
+  <text class="note" x="450" y="392" text-anchor="middle">frpc dials out — nothing listens on your PC; the VPS only forwards over the tunnel it already has</text>
+  <text class="note" x="450" y="410" text-anchor="middle">raw TCP ports (game servers, SSH to the VPS itself, …) ride the same daemon as L4 stream ports</text>
+</svg>

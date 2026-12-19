@@ -39,3 +39,27 @@ features:
     title: Tray + notifications
     details: Lives quietly in the system tray and alerts you when a tunnel drops and when it reconnects.
 ---
+
+## How it works
+
+Set up one (or more) VPS as the router, make DNS records point at it, and
+NerazimNet handles the rest — frps + Nginx provisioning on the VPS, a single
+outbound QUIC tunnel from your PC, and TLS/auth at the edge. Nothing listens
+on your machine; services only become reachable through the tunnel your PC
+already dialed.
+
+<div class="diagram">
+  <img :src="withBase(isDark ? '/architecture-dark.svg' : '/architecture.svg')"
+       alt="NerazimNet architecture — local PC tunnels out to a VPS router; clients reach it over HTTPS">
+</div>
+
+<script setup>
+import { withBase, useData } from 'vitepress'
+const { isDark } = useData()
+</script>
+
+::: tip Why a VPS and not just port-forwarding?
+No router access, no CGNAT problems, no inbound ports on your network, and a
+stable public IP that outlives reinstalls — plus TLS certs, basic-auth, and
+IP allowlists already automated at the edge.
+:::

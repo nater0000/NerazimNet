@@ -39,6 +39,19 @@ html.dark {
   filter: drop-shadow(0 12px 32px rgba(34, 197, 94, 0.25));
 }
 
+/* architecture diagram breathing room */
+.diagram {
+  margin: 24px 0;
+  padding: 20px 24px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 12px;
+  background: var(--vp-c-bg-soft);
+}
+.diagram img {
+  width: 100%;
+  height: auto;
+}
+
 /* cleaner custom-container titles */
 .custom-block.tip .custom-block-title,
 .custom-block.warning .custom-block-title {
