@@ -129,3 +129,8 @@ settings.yaml
 verification.dat
 _shot_*.png
 _port/
+
+# VitePress docs site
+node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/

@@ -1,0 +1,14 @@
+{
+  "name": "nerazimnet",
+  "private": true,
+  "description": "Secure reverse tunnel manager — FRP/QUIC tunnels, one-click VPS provisioning, multi-device sync.",
+  "type": "module",
+  "scripts": {
+    "docs:dev": "vitepress dev docs",
+    "docs:build": "vitepress build docs",
+    "docs:preview": "vitepress preview docs"
+  },
+  "devDependencies": {
+    "vitepress": "1.6.4"
+  }
+}

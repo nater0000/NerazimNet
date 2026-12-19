@@ -1,0 +1,46 @@
+/* NerazimNet brand — neon-green logo on dark, teal accent */
+
+:root {
+  --vp-c-brand-1: #15803d;
+  --vp-c-brand-2: #16a34a;
+  --vp-c-brand-3: #22c55e;
+  --vp-c-brand-soft: rgba(34, 197, 94, 0.16);
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(120deg, #22c55e 20%, #22d3ee);
+  --vp-home-hero-image-background-image: linear-gradient(135deg, #22c55e 30%, #22d3ee);
+  --vp-home-hero-image-filter: blur(56px);
+}
+
+html.dark {
+  --vp-c-brand-1: #4ade80;
+  --vp-c-brand-2: #22c55e;
+  --vp-c-brand-3: #16a34a;
+  --vp-c-brand-soft: rgba(74, 222, 128, 0.18);
+
+  --vp-home-hero-name-background: linear-gradient(120deg, #4ade80 20%, #22d3ee);
+}
+
+/* feature cards: lift + accent border on hover */
+.VPFeature {
+  transition: border-color 0.25s, transform 0.25s, box-shadow 0.25s;
+}
+.VPFeature:hover {
+  border-color: var(--vp-c-brand-2);
+  transform: translateY(-2px);
+  box-shadow: 0 8px 24px rgba(34, 197, 94, 0.08);
+}
+.VPFeature .icon {
+  font-size: 1.6em;
+}
+
+/* hero image glow */
+.VPImage.image-src {
+  filter: drop-shadow(0 12px 32px rgba(34, 197, 94, 0.25));
+}
+
+/* cleaner custom-container titles */
+.custom-block.tip .custom-block-title,
+.custom-block.warning .custom-block-title {
+  letter-spacing: 0.02em;
+}
