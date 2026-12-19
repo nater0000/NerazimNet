@@ -75,6 +75,7 @@ export default defineConfig({
       text: 'Edit this page on GitHub',
     },
     search: { provider: 'local' },
+    outline: { level: [2, 3], label: 'On this page' },
     footer: {
       message: 'MIT — built on Python + CustomTkinter · <a href="https://buymeacoffee.com/nathan_">Buy me a coffee</a>',
       copyright: 'nater0000',
