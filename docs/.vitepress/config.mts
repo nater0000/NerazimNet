@@ -24,7 +24,7 @@ export default defineConfig({
     nav: [
       { text: 'Guide', link: '/guide/getting-started' },
       { text: 'Manual', link: '/readme' },
-      { text: 'Changelog', link: '/changelog-v0.5.3' },
+      { text: 'Changelog', link: '/changelog-v0.6.0' },
       { text: 'Releases', link: 'https://github.com/nater0000/nerazimnet/releases/latest' },
       { text: 'Sponsor', link: 'https://buymeacoffee.com/nathan_' },
     ],
@@ -48,6 +48,7 @@ export default defineConfig({
         text: 'Changelog',
         collapsed: true,
         items: [
+          { text: 'v0.6.0', link: '/changelog-v0.6.0' },
           { text: 'v0.5.3', link: '/changelog-v0.5.3' },
           { text: 'v0.5.2', link: '/changelog-v0.5.2' },
           { text: 'v0.5.1', link: '/changelog-v0.5.1' },
