@@ -13,7 +13,7 @@ hero:
       text: Get started
       link: /guide/getting-started
     - theme: alt
-      text: Download v0.5.3
+      text: Download
       link: https://github.com/nater0000/nerazimnet/releases/latest
     - theme: alt
       text: GitHub

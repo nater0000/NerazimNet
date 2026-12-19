@@ -2,6 +2,22 @@
 
 From installer to a live public URL for a local service in about five minutes.
 
+## What you need
+
+- **A local service** to expose — anything listening on your machine:
+  a dev server, a game server, a self-hosted app, SSH, a file share.
+- **One Linux VPS** — any provider, fresh install is fine; NerazimNet
+  provisions everything else on it. Cheapest tier works (it only routes).
+- **A domain** you can point DNS records at — or a subdomain off a domain
+  you already own. That's how clients find the VPS.
+- **A PC** running Windows, macOS, or Linux — that's where NerazimNet lives.
+
+::: info In one sentence
+Your PC tunnels *out* to the VPS over QUIC; the public hits the VPS over
+HTTPS and gets proxied back through that same tunnel. Your firewall stays
+fully closed.
+:::
+
 ## 1. Install
 
 Grab the package for your platform from the

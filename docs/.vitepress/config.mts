@@ -25,7 +25,7 @@ export default defineConfig({
       { text: 'Guide', link: '/guide/getting-started' },
       { text: 'Manual', link: '/readme' },
       { text: 'Changelog', link: '/changelog-v0.5.3' },
-      { text: 'v0.5.3', link: 'https://github.com/nater0000/nerazimnet/releases/latest' },
+      { text: 'Releases', link: 'https://github.com/nater0000/nerazimnet/releases/latest' },
       { text: 'Sponsor', link: 'https://buymeacoffee.com/nathan_' },
     ],
     sidebar: [
