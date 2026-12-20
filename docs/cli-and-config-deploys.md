@@ -164,3 +164,16 @@ The store needs the master password to open. Resolution chain for `nn`:
 - 2026-12-15 — Separate `nn` console script (user); argparse over click to
   keep the frozen bundle lean.
 - 2026-12-15 — Output: human table + `--json` everywhere (user).
+- 2026-12-19 — **Shared desired state**: GUI and `nn` are concurrent
+  writers of `frp/desired.json`. TunnelManager now merges disk state with
+  per-process start/stop deltas on every reconcile (deltas consumed on
+  successful write; last-writer-wins per tunnel). Without this, a running
+  GUI's reconcile would delete tomls `nn` had just started.
+- 2026-12-19 — **Frozen `--cli` console**: the exe is `--windowed`, so the
+  `--cli` path attaches to the parent console (`AttachConsole` + `CONOUT$`)
+  on Windows. `nn` via pip remains the canonical interface — a windowed
+  process doesn't block the shell, so output can interleave with the
+  prompt. keyring's backend plugins are collected automatically by
+  PyInstaller's `hook-keyring` (entry-point metadata + submodules).
+- 2026-12-19 — Verbosity: `-v`/`--verbose` (DEBUG) / `-q`/`--quiet`
+  (errors-only) tune the stderr log handler; the file log stays DEBUG.

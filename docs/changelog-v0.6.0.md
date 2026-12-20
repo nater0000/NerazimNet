@@ -22,6 +22,13 @@
   the file, `started = true` starts tunnels on this device.
   Schema + semantics: `docs/cli-and-config-deploys.md`.
 
+## Fixes
+
+- **Concurrent desired-state writes** — `TunnelManager` reconciles now
+  merge `frp/desired.json` with the process's own start/stop deltas, so a
+  running GUI and `nn tunnels start/stop` no longer clobber each other
+  (previously one side's reconcile could delete the other's frpc config).
+
 ## Version
 
 - Bumped to 0.6.0.

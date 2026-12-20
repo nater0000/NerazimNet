@@ -550,13 +550,13 @@ def cmd_apply(args):
                 elif not _provision(ctrl, cm, obj, admin_user, password, email):
                     provision_fail += 1
 
-    # nginx route sync for servers whose tunnels changed
+    # nginx route sync for servers whose tunnels changed — payloads carry
+    # server_id even for deletes (post-delete store lookups return None)
     sync_fail = 0
     if not args.skip_routes:
-        touched = {cm.get_object_by_id(p['id']).get('server_id')
-                   for a, k, _n, p in ops
+        touched = {p.get('server_id') for a, k, _n, p in ops
                    if k == 'tunnel' and a in ('add', 'update', 'delete')
-                   and cm.get_object_by_id(p['id'])}
+                   and p.get('server_id')}
         for sid in touched:
             server = cm.get_object_by_id(sid)
             if server and not _sync_routes(ctrl, cm, server):
@@ -658,6 +658,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog='nn', description="NerazimNet command-line interface.")
     p.add_argument('--config-dir', metavar='DIR',
                    help="override the app-data directory ($NN_CONFIG_DIR)")
+    p.add_argument('-v', '--verbose', action='store_true',
+                   help="DEBUG logging on stderr (file log is always full)")
+    p.add_argument('-q', '--quiet', action='store_true',
+                   help="errors only on stderr (command output unaffected)")
     sub = p.add_subparsers(dest='command', required=True)
 
     s = sub.add_parser('status', help="daemon + tunnel rollup")
@@ -734,6 +738,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.config_dir:
         os.environ['NN_CONFIG_DIR'] = args.config_dir
+    # Console handler verbosity — the file log always stays full DEBUG.
+    level = (logging.DEBUG if args.verbose
+             else logging.ERROR if args.quiet else logging.WARNING)
+    for h in logging.getLogger().handlers:
+        if (isinstance(h, logging.StreamHandler)
+                and not isinstance(h, logging.FileHandler)):
+            h.setLevel(level)
     try:
         return args.func(args)
     except KeyboardInterrupt:

@@ -56,6 +56,8 @@ class TunnelManager:
                  start_monitor: bool = True):
         self.controller = controller
         self.desired_tunnels = set()          # { tunnel_id } user wants running
+        self._desired_added = set()           # this process explicitly started
+        self._desired_removed = set()         # this process explicitly stopped
         self.frp_daemons = {}                 # { server_id: {'admin_port': int, 'api_up': bool} }
         self.config_hashes = {}               # { server_id: hash of last written frpc.toml }
         self.daemon_logs = {}                 # { server_id: deque() }
@@ -201,14 +203,30 @@ class TunnelManager:
                 self.frp_daemons[server_id] = {'admin_port': port, 'api_up': False}
             if server_id and password:
                 self._admin_creds[server_id] = password
+        for tid in self._read_desired_state():
+            self.desired_tunnels.add(tid)
+        if self.desired_tunnels:
+            logging.info(f"Recovered {len(self.desired_tunnels)} desired tunnels from disk.")
+
+    def _read_desired_state(self) -> set:
         try:
             with open(self._desired_state_path(), 'r', encoding='utf-8') as f:
-                for tid in json.load(f).get('tunnels', []):
-                    self.desired_tunnels.add(tid)
-            if self.desired_tunnels:
-                logging.info(f"Recovered {len(self.desired_tunnels)} desired tunnels from disk.")
+                return set(json.load(f).get('tunnels', []))
         except (OSError, json.JSONDecodeError):
-            pass
+            return set()
+
+    def _refresh_desired_from_disk(self):
+        """Merges on-disk desired state with this process's start/stop deltas.
+
+        Multiple processes (GUI + `nn tunnels …`) share desired.json; a
+        naive in-memory-only set lets one process's reconcile delete
+        tunnels another just started. Disk is the shared truth; this
+        process's own deltas (start/stop since boot) overlay it, so a
+        CLI-started tunnel survives the GUI's next reconcile and vice
+        versa. Last writer wins per tunnel across processes."""
+        disk = self._read_desired_state()
+        with self._lock:
+            self.desired_tunnels = (disk - self._desired_removed) | self._desired_added
 
     def _write_desired_state(self):
         try:
@@ -217,6 +235,13 @@ class TunnelManager:
             with open(tmp_path, 'w', encoding='utf-8') as f:
                 json.dump({'tunnels': sorted(self.desired_tunnels)}, f)
             os.replace(tmp_path, path)
+            # Deltas are now persisted — clear them so a later
+            # _refresh_desired_from_disk doesn't resurrect entries another
+            # process has since removed. Keeping them until write success
+            # means an OSError retries the intent on the next reconcile.
+            with self._lock:
+                self._desired_added.clear()
+                self._desired_removed.clear()
         except OSError as e:
             logging.warning(f"Could not persist desired tunnel state: {e}")
 
@@ -667,7 +692,11 @@ class TunnelManager:
         if stale_ids:
             with self._lock:
                 for tid in stale_ids:
+                    # Deleted objects can never be desired — keep them out
+                    # even if another process re-adds the stale id.
                     self.desired_tunnels.discard(tid)
+                    self._desired_removed.add(tid)
+                    self._desired_added.discard(tid)
         return by_server
 
     def _reconcile(self):
@@ -680,6 +709,7 @@ class TunnelManager:
             self._reconcile_lock.release()
 
     def _reconcile_inner(self):
+        self._refresh_desired_from_disk()
         creds = self.controller.get_automation_credentials()
         frp_token = (creds or {}).get('frp_token')
         desired_by_server = self._desired_servers()
@@ -936,6 +966,8 @@ class TunnelManager:
         the daemon stops each frpc and exits when none remain."""
         logging.info("Stopping all active tunnels...")
         with self._lock:
+            self._desired_removed |= self.desired_tunnels
+            self._desired_added -= self.desired_tunnels
             self.desired_tunnels.clear()
         try:
             self._reconcile()
@@ -945,6 +977,7 @@ class TunnelManager:
         self.controller.refresh_dashboard()
 
     def start_tunnel(self, tunnel_id: str) -> tuple[bool, str]:
+        self._refresh_desired_from_disk()
         with self._lock:
             already_desired = tunnel_id in self.desired_tunnels
             self.tunnel_error_messages.pop(tunnel_id, None)
@@ -1019,6 +1052,8 @@ class TunnelManager:
 
         with self._lock:
             self.desired_tunnels.add(tunnel_id)
+            self._desired_added.add(tunnel_id)
+            self._desired_removed.discard(tunnel_id)
             self.tunnel_logs[tunnel_id] = deque(maxlen=500)
             route_label = "Local route" if is_local_route else "Tunnel"
             self.tunnel_logs[tunnel_id].append(
@@ -1048,9 +1083,12 @@ class TunnelManager:
     def stop_tunnel(self, tunnel_id: str, refresh_ui: bool = True):
         """Stops a tunnel by removing it from desired state and reloading frpc."""
         logging.debug(f"Attempting to stop tunnel {tunnel_id}. Refresh UI: {refresh_ui}")
+        self._refresh_desired_from_disk()
         with self._lock:
             was_desired = tunnel_id in self.desired_tunnels
             self.desired_tunnels.discard(tunnel_id)
+            self._desired_removed.add(tunnel_id)
+            self._desired_added.discard(tunnel_id)
             self.tunnel_error_messages.pop(tunnel_id, None)
             self.route_health.pop(tunnel_id, None)
             if tunnel_id in self.tunnel_logs:
@@ -1347,6 +1385,8 @@ class TunnelManager:
         without this, log deques and status entries accumulate forever."""
         with self._lock:
             self.desired_tunnels.discard(tunnel_id)
+            self._desired_removed.add(tunnel_id)
+            self._desired_added.discard(tunnel_id)
             self.tunnel_logs.pop(tunnel_id, None)
             self._prev_statuses.pop(tunnel_id, None)
             self.tunnel_error_messages.pop(tunnel_id, None)

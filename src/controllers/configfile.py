@@ -420,7 +420,10 @@ def execute(cm, ops: list, desired_servers: list, desired_tunnels: list,
         o.pop('_auto_port', None)
         return o
 
-    # servers first — tunnel server_id refs may point at file-declared ones
+    # servers first — tunnel server_id refs may point at file-declared
+    # ones; deletes are deferred until after tunnels are removed so a
+    # server is never deleted while its tunnels still exist
+    deferred_deletes = []
     for action, kind, name, payload in ops:
         if kind != 'server':
             continue
@@ -433,8 +436,7 @@ def execute(cm, ops: list, desired_servers: list, desired_tunnels: list,
             cm.update_object(payload['id'], strip(payload))
             summary['updated'].append(('server', name))
         elif action == 'delete':
-            cm.delete_object(payload['id'])
-            summary['deleted'].append(('server', name))
+            deferred_deletes.append((name, payload))
 
     started_by_id = {}
     for t in desired_tunnels:
@@ -469,4 +471,8 @@ def execute(cm, ops: list, desired_servers: list, desired_tunnels: list,
             summary['stop'].append(payload['id'])
             summary['deleted'].append(('tunnel', name))
             cm.delete_object(payload['id'])
+
+    for name, payload in deferred_deletes:
+        cm.delete_object(payload['id'])
+        summary['deleted'].append(('server', name))
     return summary

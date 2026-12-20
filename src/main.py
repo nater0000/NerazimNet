@@ -24,9 +24,28 @@ def main():
     if '--cli' in sys.argv:
         # Command-line passthrough: `NerazimNet.exe --cli <args>` runs the
         # same `nn` interface shipped via `pip install` / `python src/cli.py`.
+        # The frozen exe is --windowed (no console), so attach to the
+        # parent console or output would go nowhere.
+        if sys.platform == 'win32' and getattr(sys, 'frozen', False):
+            import ctypes
+            try:
+                if ctypes.windll.kernel32.AttachConsole(-1):  # parent proc
+                    sys.stdout = open('CONOUT$', 'w', encoding='utf-8',
+                                      errors='replace')
+                    sys.stderr = open('CONOUT$', 'w', encoding='utf-8',
+                                      errors='replace')
+                    sys.stdin = open('CONIN$', 'r')
+            except OSError:
+                pass
         import cli
         sys.argv = ['nn'] + [a for a in sys.argv[1:] if a != '--cli']
-        sys.exit(cli.main())
+        rc = cli.main()
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        sys.exit(rc)
     if '--daemon' in sys.argv:
         # Headless supervisor mode — launched by the OS service
         # (Scheduled Task / systemd user / LaunchAgent), owns frpc

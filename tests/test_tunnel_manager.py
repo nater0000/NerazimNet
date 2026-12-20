@@ -671,3 +671,72 @@ class TestUnprovisionedGate:
                      'tun1': make_tunnel(route_type='local')}
         ok, msg = manager.start_tunnel('tun1')
         assert ok, msg
+
+
+class TestDesiredStateSharing:
+    """GUI + `nn` share desired.json — each process's reconcile must merge
+    with on-disk state instead of clobbering the other's tunnels."""
+
+    def _second(self, controller, tmp_path):
+        from controllers.tunnel_manager import TunnelManager
+        return TunnelManager(
+            controller,
+            frp_config_dir=str(tmp_path),
+            ensure_daemon=lambda: True,
+            frpc_command=[sys.executable, FAKE_FRPC],
+            start_monitor=False)
+
+    def _objects(self):
+        return {'srv1': make_server(),
+                'tun1': make_tunnel(),
+                'tun2': make_tunnel(tid='tun2', remote_port='8444',
+                                    hostname='b.example.com')}
+
+    def test_other_process_start_survives_reconcile(self, manager, tmp_path):
+        c = manager.controller
+        c.objects = self._objects()
+        manager.start_tunnel('tun1')          # GUI: disk={tun1}
+
+        cli_tm = self._second(c, tmp_path)    # CLI instance recovers {tun1}
+        ok, _ = cli_tm.start_tunnel('tun2')   # disk={tun1,tun2}
+        assert ok
+
+        # GUI reconcile (e.g. its monitor or another start/stop) must not
+        # delete the CLI-started tunnel's proxy.
+        manager._reconcile()
+        text = _toml_text(manager)
+        assert 'tun2' in text
+        desired = json.load(open(manager._desired_state_path()))
+        assert set(desired['tunnels']) == {'tun1', 'tun2'}
+
+    def test_stop_in_other_process_wins(self, manager, tmp_path):
+        c = manager.controller
+        c.objects = self._objects()
+        manager.start_tunnel('tun1')
+        manager.start_tunnel('tun2')
+
+        cli_tm = self._second(c, tmp_path)
+        cli_tm.stop_tunnel('tun1')            # CLI: disk={tun2}
+
+        manager._reconcile()
+        desired = json.load(open(manager._desired_state_path()))
+        assert 'tun1' not in desired['tunnels']
+        assert 'tun1' not in _toml_text(manager)
+
+    def test_fresh_instance_recovers_shared_state(self, manager, tmp_path):
+        c = manager.controller
+        c.objects = self._objects()
+        manager.start_tunnel('tun1')
+        manager.start_tunnel('tun2')
+
+        cli_tm = self._second(c, tmp_path)
+        assert cli_tm.desired_tunnels == {'tun1', 'tun2'}
+
+    def test_deleted_tunnel_stays_out(self, manager, tmp_path):
+        c = manager.controller
+        c.objects = self._objects()
+        manager.start_tunnel('tun1')
+        del c.objects['tun1']                  # object deleted from store
+        cli_tm = self._second(c, tmp_path)     # still sees stale desired entry
+        cli_tm._reconcile()                    # prunes it
+        assert 'tun1' not in cli_tm.desired_tunnels
