@@ -26,7 +26,7 @@ def appdata(tmp_path, monkeypatch):
     monkeypatch.setattr(
         'controllers.tunnel_manager.get_app_data_dir', lambda: str(tmp_path))
     monkeypatch.setattr(cli, 'get_app_data_dir', lambda: str(tmp_path))
-    monkeypatch.setattr(cli, 'setup_logger', lambda: None)
+    monkeypatch.setattr(cli, 'setup_logger', lambda **kw: None)
     cfg_dir = tmp_path / 'syncthing_config'
     cfg_dir.mkdir(exist_ok=True)
     (cfg_dir / 'config.xml').write_text(
@@ -275,5 +275,5 @@ def test_auth_login_verifies_password(appdata, monkeypatch, capsys):
 
 
 def test_main_returns_exit_code(appdata, monkeypatch):
-    monkeypatch.setattr(cli, 'setup_logger', lambda: None)
+    monkeypatch.setattr(cli, 'setup_logger', lambda **kw: None)
     assert cli.main(['version']) == 0

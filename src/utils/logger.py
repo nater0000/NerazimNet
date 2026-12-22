@@ -3,10 +3,14 @@ from logging.handlers import RotatingFileHandler
 import os
 from utils.paths import get_app_data_dir
 
-def setup_logger():
+def setup_logger(console_level: int = None):
     """
     Configures the root logger for the entire application.
     It logs to a rotating file and to the console.
+
+    console_level sets the stream handler's level at construction (so even
+    the init message is filtered); None leaves it inheriting root (DEBUG),
+    which is what the GUI wants. The file handler is always full detail.
     """
     log_dir = os.path.join(get_app_data_dir(), 'logs')
     os.makedirs(log_dir, exist_ok=True)
@@ -39,6 +43,8 @@ def setup_logger():
             except Exception:
                 pass
         stream_handler = logging.StreamHandler()
+        if console_level is not None:
+            stream_handler.setLevel(console_level)
         stream_handler.setFormatter(formatter)
         logger.addHandler(stream_handler)
 

@@ -746,7 +746,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None):
-    setup_logger()
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.config_dir:
@@ -754,6 +753,7 @@ def main(argv=None):
     # Console handler verbosity — the file log always stays full DEBUG.
     level = (logging.DEBUG if args.verbose
              else logging.ERROR if args.quiet else logging.WARNING)
+    setup_logger(console_level=level)
     for h in logging.getLogger().handlers:
         if (isinstance(h, logging.StreamHandler)
                 and not isinstance(h, logging.FileHandler)):
