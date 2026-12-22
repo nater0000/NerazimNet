@@ -48,8 +48,10 @@ dev = ["pytest", "PyInstaller"]
 [project.urls]
 "Homepage" = "https://github.com/nater0000/nerazimnet"
 
-[tool.setuptools]
-packages = ["src"]
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+namespaces = true
 
 # Custom tool section to define script paths
 [tool.nerazimnet]
