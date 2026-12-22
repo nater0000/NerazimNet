@@ -184,7 +184,7 @@ def _build_context(args, need_tunnels=False):
         raise SystemExit(EXIT_LOCKED)
     ok, recovery_key = cm.unlock_with_password(password)
     if not ok:
-        print("error: wrong master password.", file=sys.stderr)
+        print("error: wrong master password." + _env_quote_hint(), file=sys.stderr)
         raise SystemExit(EXIT_LOCKED)
     if recovery_key:
         print(f"New store initialized. Recovery key (keep it safe): {recovery_key}")
@@ -194,6 +194,18 @@ def _build_context(args, need_tunnels=False):
         tm = TunnelManager(ctrl, start_monitor=False)
         ctrl.tunnel_manager = tm
     return ctrl, cm, tm
+
+
+def _env_quote_hint() -> str:
+    """On failed unlocks: cmd `set VAR="..."` keeps the quotes inside the
+    value — a password that looks right in the shell is silently wrong.
+    Correct cmd form: set "VAR=value" (quotes around the whole assignment)."""
+    env_pw = os.environ.get(nn_secrets.ENV_PASSWORD, '')
+    if env_pw != env_pw.strip('"'):
+        return ('\n  note: NN_PASSWORD contains literal quote characters —\n'
+                '  cmd `set VAR="..."` embeds them. Use '
+                '`set "VAR=my pass"` or no quotes.')
+    return ''
 
 
 def _resolve_tunnel(cm, ref):
@@ -612,7 +624,8 @@ def cmd_auth_login(args):
         password = getpass.getpass("Master password: ")
     ok, recovery_key = cm.unlock_with_password(password)
     if not ok:
-        print("error: wrong master password — not stored.", file=sys.stderr)
+        print("error: wrong master password — not stored." + _env_quote_hint(),
+              file=sys.stderr)
         return EXIT_LOCKED
     ok, msg = nn_secrets.set_in_keyring(password)
     print(msg)

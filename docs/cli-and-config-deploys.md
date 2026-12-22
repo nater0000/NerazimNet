@@ -127,6 +127,11 @@ The store needs the master password to open. Resolution chain for `nn`:
   regression, just a documented fallback.
 - **Env var exposure**: `NN_PASSWORD` is visible in `/proc/*/environ` and
   shell history — standard tradeoff; doc it, don't print it, accept it.
+- **cmd quoting trap**: `set NN_PASSWORD="my pass"` embeds the quotes in
+  the value (correct: `set "NN_PASSWORD=my pass"`). Spaces otherwise need
+  no escaping. On a failed unlock from an env-sourced password that
+  begins/ends with `"`, `nn` prints a hint — values are never mutated,
+  so passwords containing genuine quotes still work.
 - **Keychain prompts**: first CLI access per login session may trigger an OS
   "allow access" dialog on macOS/KDE — one-time per item.
 - **`keyring` dep**: +1 runtime dep (pure Python, no native compile on
