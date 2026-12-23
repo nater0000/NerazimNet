@@ -40,7 +40,7 @@ dependencies = [
 ]
 
 [project.scripts]
-nn = "src.cli:main"
+nn = "nerazimnet.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest", "PyInstaller"]
@@ -48,10 +48,18 @@ dev = ["pytest", "PyInstaller"]
 [project.urls]
 "Homepage" = "https://github.com/nater0000/nerazimnet"
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["src*"]
-namespaces = true
+# src/ installs under the `nerazimnet` package name — flat `src`/`utils`/
+# `controllers` top-level names collide with sibling projects using the
+# same layout. cli.py prepends its own dir to sys.path, so the flat
+# `from utils...` imports keep working in every install mode.
+[tool.setuptools]
+package-dir = {"nerazimnet" = "src"}
+packages = [
+    "nerazimnet",
+    "nerazimnet.controllers",
+    "nerazimnet.utils",
+    "nerazimnet.views",
+]
 
 # Custom tool section to define script paths
 [tool.nerazimnet]
