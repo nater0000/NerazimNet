@@ -21,7 +21,7 @@ Separate console entry point, same package:
 
 ```toml
 [project.scripts]
-nn = "src.cli:main"
+nn = "nerazimnet.cli:main"   # flat src/ mapped to the `nerazimnet` package
 ```
 
 `argparse` only (stdlib) — no click/typer dependency; the project deliberately
@@ -31,7 +31,7 @@ for source/pip installs.
 
 ```
 nn status [--json]                     # daemon + per-tunnel rollup
-nn tunnels list [--json]
+nn tunnels list [--json]               # table shows an 8-char ID column
 nn tunnels start <name|id> [--all]
 nn tunnels stop  <name|id> [--all]
 nn tunnels log   <name|id> [--lines N]
@@ -44,8 +44,14 @@ nn auth login|logout|status          # OS keychain for the master password
 nn version
 ```
 
+`list`/`start`/`stop`/`log` also work unqualified (`nn start x` ≡
+`nn tunnels start x`). `<name|id>` accepts a hostname, full id, or any
+unambiguous id prefix — the 8-char ID column in `list` is a valid prefix,
+full ids via `--json`. git-style `help` works anywhere a subcommand is
+expected: `nn help`, `nn help tunnels start`, `nn tunnels help`.
+
 Global flags: `--json` (machine output everywhere), `--quiet`, `--verbose`,
-`--config-dir <path>` (override app-data dir — dev/CI use).
+`-V/--version`, `--config-dir <path>` (override app-data dir — dev/CI use).
 
 Exit codes: `0` ok, `1` failure, `2` usage/arg error, `3` locked-store
 (couldn't decrypt — see §4), `4` partial success (e.g. some tunnels failed

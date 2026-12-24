@@ -328,8 +328,10 @@ def cmd_tunnels_list(args):
     if args.json:
         print(json.dumps(rows, indent=2))
     elif rows:
-        _print_table(rows, [('hostname', 'HOSTNAME'), ('server', 'SERVER'),
-                            ('route_type', 'ROUTE'), ('remote_port', 'PORT'),
+        disp = [dict(r, id=r['id'][:8]) for r in rows]
+        _print_table(disp, [('id', 'ID'), ('hostname', 'HOSTNAME'),
+                            ('server', 'SERVER'), ('route_type', 'ROUTE'),
+                            ('remote_port', 'PORT'),
                             ('local_destination', 'DEST'), ('message', 'STATE')])
     else:
         print("no tunnels configured")
@@ -337,6 +339,9 @@ def cmd_tunnels_list(args):
 
 
 def _tunnels_start_stop(args, start):
+    if not getattr(args, 'all', False) and not args.name:
+        print("error: provide a tunnel name or --all", file=sys.stderr)
+        return EXIT_USAGE
     ctrl, cm, tm = _build_context(args, need_tunnels=True)
     targets = []
     if getattr(args, 'all', False):
@@ -402,7 +407,9 @@ def cmd_servers_list(args):
     if args.json:
         print(json.dumps(rows, indent=2))
     elif rows:
-        _print_table(rows, [('name', 'NAME'), ('ip_address', 'IP / HOST'),
+        disp = [dict(r, id=r['id'][:8]) for r in rows]
+        _print_table(disp, [('id', 'ID'), ('name', 'NAME'),
+                            ('ip_address', 'IP / HOST'),
                             ('admin_user', 'ADMIN'), ('transport', 'TRANSPORT'),
                             ('provisioned', 'PROVISIONED'), ('tunnels', 'TUNNELS')])
     else:
@@ -666,6 +673,26 @@ def cmd_version(args):
 # Entry
 # ------------------------------------------------------------------
 
+def _add_tunnel_verbs(subparsers, shorthand=False):
+    """Registers list/start/stop/log. With shorthand=True these sit at the
+    top level (`nn start` ≡ `nn tunnels start`)."""
+    help_of = (f"shorthand for 'tunnels {{}}'".format if shorthand
+               else lambda _: None)
+    tl = subparsers.add_parser('list', help=help_of('list'))
+    tl.add_argument('--json', action='store_true')
+    tl.set_defaults(func=cmd_tunnels_list)
+    for verb, fn in (('start', cmd_tunnels_start), ('stop', cmd_tunnels_stop)):
+        sp = subparsers.add_parser(verb, help=help_of(verb))
+        sp.add_argument('name', nargs='?', help="tunnel hostname or id prefix")
+        sp.add_argument('--all', action='store_true',
+                        help=f"{verb} every tunnel assigned to this device")
+        sp.set_defaults(func=fn)
+    lg = subparsers.add_parser('log', help=help_of('log'))
+    lg.add_argument('name', help="tunnel hostname or id prefix")
+    lg.add_argument('--lines', type=int, default=0, metavar='N')
+    lg.set_defaults(func=cmd_tunnels_log)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog='nn', description="NerazimNet command-line interface.")
@@ -675,6 +702,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="DEBUG logging on stderr (file log is always full)")
     p.add_argument('-q', '--quiet', action='store_true',
                    help="errors only on stderr (command output unaffected)")
+    p.add_argument('-V', '--version', action='version',
+                   version=f"nn {get_version()} (frp {get_frp_version()})")
     sub = p.add_subparsers(dest='command', required=True)
 
     s = sub.add_parser('status', help="daemon + tunnel rollup")
@@ -683,19 +712,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     t = sub.add_parser('tunnels', help="tunnel operations")
     ts = t.add_subparsers(dest='action', required=True)
-    tl = ts.add_parser('list')
-    tl.add_argument('--json', action='store_true')
-    tl.set_defaults(func=cmd_tunnels_list)
-    for verb, fn in (('start', cmd_tunnels_start), ('stop', cmd_tunnels_stop)):
-        sp = ts.add_parser(verb)
-        sp.add_argument('name', nargs='?', help="tunnel hostname or id prefix")
-        sp.add_argument('--all', action='store_true',
-                        help=f"{verb} every tunnel assigned to this device")
-        sp.set_defaults(func=fn)
-    lg = ts.add_parser('log')
-    lg.add_argument('name')
-    lg.add_argument('--lines', type=int, default=0, metavar='N')
-    lg.set_defaults(func=cmd_tunnels_log)
+    _add_tunnel_verbs(ts)
+    _add_tunnel_verbs(sub, shorthand=True)
 
     sv = sub.add_parser('servers', help="server operations")
     svs = sv.add_subparsers(dest='action', required=True)
@@ -745,9 +763,32 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _normalize_help(argv):
+    """git-style `help` in command position → `-h`:
+    `nn help [cmd [sub]]` and `nn <group> help [sub]`."""
+    argv = list(argv)
+    i = 0  # skip leading global flags to find the command word
+    while i < len(argv):
+        a = argv[i]
+        if a == '--config-dir':
+            i += 2
+        elif a.startswith('--config-dir=') or a in ('-v', '--verbose',
+                                                    '-q', '--quiet'):
+            i += 1
+        else:
+            break
+    if i < len(argv) and argv[i] == 'help':
+        return argv[:i] + argv[i + 1:] + ['-h']
+    if (i + 1 < len(argv) and argv[i] in ('tunnels', 'servers', 'auth')
+            and argv[i + 1] == 'help'):
+        return argv[:i + 1] + argv[i + 2:] + ['-h']
+    return argv
+
+
 def main(argv=None):
     parser = build_parser()
-    args = parser.parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    args = parser.parse_args(_normalize_help(argv))
     if args.config_dir:
         os.environ['NN_CONFIG_DIR'] = args.config_dir
     # Console handler verbosity — the file log always stays full DEBUG.

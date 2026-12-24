@@ -71,6 +71,43 @@ def test_parser_requires_command():
         cli.build_parser().parse_args([])
 
 
+def test_parser_shorthand_verbs():
+    p = cli.build_parser()
+    args = p.parse_args(['start', 'app.example.com'])
+    assert args.func is cli.cmd_tunnels_start
+    assert args.name == 'app.example.com'
+    args = p.parse_args(['stop', '--all'])
+    assert args.func is cli.cmd_tunnels_stop and args.all
+    args = p.parse_args(['list', '--json'])
+    assert args.func is cli.cmd_tunnels_list
+    args = p.parse_args(['log', 'x', '--lines', '5'])
+    assert args.func is cli.cmd_tunnels_log and args.lines == 5
+
+
+@pytest.mark.parametrize('argv,expected', [
+    (['help'], ['-h']),
+    (['help', 'tunnels'], ['tunnels', '-h']),
+    (['help', 'tunnels', 'start'], ['tunnels', 'start', '-h']),
+    (['tunnels', 'help'], ['tunnels', '-h']),
+    (['tunnels', 'help', 'log'], ['tunnels', 'log', '-h']),
+    (['servers', 'help'], ['servers', '-h']),
+    (['-q', 'tunnels', 'help'], ['-q', 'tunnels', '-h']),
+    (['--config-dir', '/x', 'help', 'status'],
+     ['--config-dir', '/x', 'status', '-h']),
+    (['status', 'help'], ['status', 'help']),   # not in command position
+    (['apply', 'help'], ['apply', 'help']),     # 'help' stays a file arg
+])
+def test_normalize_help(argv, expected):
+    assert cli._normalize_help(argv) == expected
+
+
+def test_version_flag(capsys):
+    with pytest.raises(SystemExit) as e:
+        cli.build_parser().parse_args(['-V'])
+    assert e.value.code == 0
+    assert 'nn ' in capsys.readouterr().out
+
+
 # ------------------------------------------------------------------
 # CliController
 # ------------------------------------------------------------------
@@ -191,6 +228,27 @@ def test_tunnels_list_json(unlocked, capsys):
     rows = json.loads(capsys.readouterr().out)
     assert rows[0]['hostname'] == 'app.example.com'
     assert rows[0]['status'] == 'stopped'
+
+
+def test_tunnels_list_shows_short_id(unlocked, capsys):
+    _ctrl, cm = unlocked
+    tid = cm.add_object('tunnel', {'hostname': 'app.example.com',
+                                   'remote_port': '31116',
+                                   'local_destination': '127.0.0.1:3000',
+                                   'client_device_id': 'self'})
+    args = cli.build_parser().parse_args(['tunnels', 'list'])
+    assert cli.cmd_tunnels_list(args) == 0
+    out = capsys.readouterr().out
+    assert tid[:8] in out          # usable as an id-prefix reference
+    assert tid not in out          # full uuid stays in --json only
+
+
+def test_start_requires_name_or_all(capsys):
+    # No unlock needed — arg validation precedes context build
+    for argv in (['tunnels', 'start'], ['start'], ['stop']):
+        args = cli.build_parser().parse_args(argv)
+        assert args.func(args) == cli.EXIT_USAGE
+    assert 'provide a tunnel name or --all' in capsys.readouterr().err
 
 
 def test_tunnels_start_validation_error(unlocked, capsys):
