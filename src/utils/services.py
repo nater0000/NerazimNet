@@ -86,6 +86,11 @@ _win_run_key_tried = False      # attempt the HKCU fallback once, not per poll
 
 def _win_ensure_running() -> bool:
     global _win_task_state, _win_run_key_tried
+    if _daemon_pid_alive():
+        # Already running — nothing to ensure. Checking first avoids probing
+        # schtasks (and its create/run-key fallback chain) on every call when
+        # the daemon is up, which matters where schtasks is policy-denied.
+        return True
     if _win_task_state == "denied":
         # schtasks was refused this session — retrying every reconcile just
         # spams errors. Keep the Run-key + detached-daemon fallback only.
