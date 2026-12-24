@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import platform
+import re
 import secrets as _secrets
 import sys
 import zipfile
@@ -385,6 +386,8 @@ def cmd_tunnels_log(args):
         print(f"error: {err}", file=sys.stderr)
         return EXIT_USAGE
     text = tm.get_tunnel_log(tunnel['id'])
+    # frpc emits ANSI colors that cmd renders as literal escapes
+    text = re.sub(r'\x1b\[[0-9;]*m', '', text)
     if args.lines:
         text = ''.join(text.splitlines(keepends=True)[-args.lines:])
     print(text or "(no log entries)")

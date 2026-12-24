@@ -28,6 +28,9 @@
   merge `frp/desired.json` with the process's own start/stop deltas, so a
   running GUI and `nn tunnels start/stop` no longer clobber each other
   (previously one side's reconcile could delete the other's frpc config).
+  **Upgrade note:** a pre-0.6.0 GUI or daemon process still uses the old
+  in-memory model and will resurrect tunnels that `nn` stops — restart
+  all NerazimNet processes after upgrading before using `nn start/stop`.
 - **Daemon ensure probes schtasks while already running** —
   `ensure_daemon_running` checked the pidfile only after attempting task
   registration, so on machines where `schtasks /Create` is denied, routine
