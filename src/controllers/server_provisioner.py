@@ -10,6 +10,7 @@ import time
 import sys
 from fabric import Connection, Config
 from invoke.exceptions import UnexpectedExit
+from paramiko.ssh_exception import AuthenticationException
 from io import BytesIO
 from jinja2 import Environment, FileSystemLoader
 
@@ -217,6 +218,7 @@ class ServerProvisioner:
             return False, self.log_output
         try:
             with self._connect() as c:
+                self._open_with_retry(c)
                 self._log("Admin connection successful.")
 
                 # Run setup steps sequentially, checking return values
@@ -655,6 +657,7 @@ class ServerProvisioner:
             return False, self.log_output
         try:
             with self._connect() as c:
+                self._open_with_retry(c)
                 self._log("Admin connection established for route sync.")
 
                 # Best effort: NOPASSWD-only sessions can't write /usr/local/bin
@@ -708,6 +711,22 @@ class ServerProvisioner:
             self._log(f"\n❌ A critical error occurred during route sync: {e}")
             logging.error(f"Route sync failed for {self.host}", exc_info=True)
             return False, self.log_output
+
+    @staticmethod
+    def _open_with_retry(c: Connection, attempts: int = 3, delay_s: float = 3.0):
+        """Opens the transport eagerly with brief retries. Fabric opens
+        lazily on first run(), so a VPS momentarily refusing the SSH
+        banner (load, MaxStartups churn) otherwise surfaces mid-flow —
+        and each step's lazy open retries into the same dead window."""
+        for i in range(attempts):
+            try:
+                c.open()
+                return
+            except Exception as e:
+                # Bad credentials can't heal with time — don't retry those.
+                if isinstance(e, AuthenticationException) or i == attempts - 1:
+                    raise
+                time.sleep(delay_s)
 
     def _resolve_server_ip(self, c: Connection) -> str:
         """Resolves the server's primary public IPv4 for binding extra-port listeners."""

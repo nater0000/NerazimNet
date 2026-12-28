@@ -1,5 +1,8 @@
 """Unit tests for ServerProvisioner — arch detection and extra_ports parsing."""
+import time
+
 import pytest
+from paramiko.ssh_exception import AuthenticationException
 
 from controllers.server_provisioner import ServerProvisioner
 
@@ -570,3 +573,42 @@ class TestVerifyFrpsEndpoint:
         monkeypatch.setattr('socket.create_connection', refuse)
         assert provisioner._verify_frps_endpoint(conn)
         assert any('NOT reachable' in m for m in provisioner.log_output)
+
+
+class TestOpenWithRetry:
+    """Transient banner/transport failures retry; auth errors do not."""
+
+    def _conn(self, failures):
+        class C:
+            def __init__(self):
+                self.calls = 0
+            def open(self):
+                self.calls += 1
+                if self.calls <= failures:
+                    raise OSError('Error reading SSH protocol banner')
+        return C()
+
+    def test_succeeds_after_transient_failures(self, monkeypatch):
+        monkeypatch.setattr(time, 'sleep', lambda s: None)
+        conn = self._conn(2)
+        ServerProvisioner._open_with_retry(conn)
+        assert conn.calls == 3
+
+    def test_gives_up_after_attempts(self, monkeypatch):
+        monkeypatch.setattr(time, 'sleep', lambda s: None)
+        conn = self._conn(99)
+        with pytest.raises(OSError):
+            ServerProvisioner._open_with_retry(conn, attempts=3)
+        assert conn.calls == 3
+
+    def test_auth_error_not_retried(self, monkeypatch):
+        monkeypatch.setattr(time, 'sleep', lambda s: None)
+        class C:
+            def __init__(self): self.calls = 0
+            def open(self):
+                self.calls += 1
+                raise AuthenticationException('bad key')
+        conn = C()
+        with pytest.raises(AuthenticationException):
+            ServerProvisioner._open_with_retry(conn)
+        assert conn.calls == 1
