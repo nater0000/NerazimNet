@@ -1,3 +1,5 @@
+from collections import defaultdict
+
 import customtkinter as ctk
 import logging
 import tkinter as tk
@@ -985,8 +987,9 @@ class DashboardView(ctk.CTkFrame):
 
     def _update_summary(self):
         """Live status counter next to the Start/Stop controls."""
-        counts = {"running": 0, "starting": 0, "error": 0,
-                  "managed": 0, "stopped": 0}
+        counts = defaultdict(int, {
+            "running": 0, "warning": 0, "edge": 0, "starting": 0,
+            "error": 0, "managed": 0, "stopped": 0})
         for tid in getattr(self, '_tunnel_iids', ()):
             counts[self._status_key(tid)] += 1
         total = sum(counts.values())
