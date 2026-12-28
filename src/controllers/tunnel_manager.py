@@ -917,7 +917,11 @@ class TunnelManager:
             seen.add(tunnel_id)
             try:
                 t0 = time.monotonic()
-                resp = requests.head(f"https://{hostname}", timeout=5, allow_redirects=True)
+                # No redirect-following: a 30x already proves the whole
+                # chain is alive — and following would hit endpoints that
+                # may 405 HEAD, adding noise to backend logs for nothing.
+                resp = requests.head(f"https://{hostname}", timeout=5,
+                                     allow_redirects=False)
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 code = resp.status_code
                 ok = code < 500  # any <5xx response proves the path is alive (401 = auth gate works)
